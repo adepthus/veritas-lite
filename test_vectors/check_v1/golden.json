@@ -1,0 +1,41 @@
+{
+  "profile": "CHECK-V1",
+  "schema": "veritas_ai_bundle_v1",
+  "content_utf8": "Veritas CHECK-V1\n",
+  "content_sha256": "2c4e10785a2f1adef98fe03f1aaabf922a2554b686a37ac5624276ef1401d2d6",
+  "content_blake2b": "0e97e3712ab350f3baa734014e2d026c987f132a2a9e22a4719652736ea73cc6",
+  "seal": {
+    "seal_id": "blake2b_2c9046d0737b03b4b1b073b7738043c9c7d00d9add97f9678523893d12c442e3",
+    "height_a": 0,
+    "hash_a": "2c4e10785a2f1adef98fe03f1aaabf922a2554b686a37ac5624276ef1401d2d6",
+    "glyph": "",
+    "epistemic_tag": "CHECK-V1"
+  },
+  "epistemic_mass": {
+    "m_irreversibility": {
+      "score": 0.0,
+      "unit": "veritas_pow_commitment_index_l3",
+      "params_version": "irreversibility_params_v1",
+      "depth_convention": "delta_h = max(0, h_tip - h_anchor)",
+      "confirmations_btc": 0,
+      "confirmations_xtb": 0,
+      "dual_rail_final": false,
+      "fee_sats": 0,
+      "fidelity_bond_sats": 0,
+      "semantics": "Ordering index (not a physical unit) of the cost of revising the public commitment, computed from the currently observed tips. Does NOT measure truth of content."
+    },
+    "m_verifiability": {
+      "state": "UNVERIFIED",
+      "mechanism": null,
+      "evidence_ref": null,
+      "notice": "UNVERIFIED CONTENT: PoW anchor proves commitment irreversibility only, not semantic truth."
+    },
+    "warning_unverified": true
+  },
+  "identity": {
+    "taproot_xonly": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+  },
+  "signatures": {
+    "schnorr_hex": "c300c8bef53d8c046c2d33370aae46b9dac2f24d2d286ff466a5175af11f3a8e8bea399f69b6521a9287e1e5b918935f88f5cb5bb9597240f160b000f4d5b74f"
+  }
+}

@@ -1,0 +1,404 @@
+# -*- coding: utf-8 -*-
+"""Offline profile auditor (`CHECK-V1`).
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+
+Default stdout is international ASCII: `OK\\n` (exit 0) or `FAIL\\n` (exit 1),
+with a single machine-readable reason token on stderr when failing:
+`SCHEMA`, `SCALAR_TRUTH`, `LEGACY_NONCANONICAL`, `SELF_CERTIFIED`,
+`HASH_MISMATCH`, `SEAL`, `SIGNATURE`, `USAGE`.
+
+Optional `--legacy-pl-check` outputs legacy Polish tokens (`zgodne\\n` / `niezgodne\\n`)
+for backward compatibility with archived CHECK-V1 audit scripts.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+from .crypto_core import verify_schnorr
+from .veritas_ai_bundle import (
+    BUNDLE_SIG_SCHEME_V1,
+    canonical_bundle_signing_bytes,
+    compute_bundle_digest,
+)
+from .veritas_ai_verify import (
+    _signature_entries,
+    validate_epistemic_mass_section,
+    validate_op_return_hex,
+)
+from .veritas_engine import generate_blake2b_seal_id
+
+PROFILE = "CHECK-V1"
+SCHEMA = "veritas_ai_bundle_v1"
+PARAMS_VERSION = "irreversibility_params_v1"
+UNVERIFIED_NOTICE = (
+    "UNVERIFIED CONTENT: PoW anchor proves commitment irreversibility only, not semantic truth."
+)
+_V_STATES = frozenset({
+    "UNVERIFIED",
+    "CHALLENGED",
+    "SETTLED_BY_ORACLE",
+    "SETTLED_BY_CONSENSUS",
+})
+_SETTLED = frozenset({"SETTLED_BY_ORACLE", "SETTLED_BY_CONSENSUS"})
+_SCALAR_KEYS = frozenset({
+    "mass",
+    "truth",
+    "truth_score",
+    "truth_value",
+    "truth_mass",
+    "epistemic_score",
+    "epistemic_truth",
+    "m_e",
+})
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX128 = re.compile(r"^[0-9a-fA-F]{128}$")
+_SEAL = re.compile(r"^blake2b_[0-9a-f]{64}$")
+
+Doc = Dict[str, Any]
+Reason = Optional[str]
+
+
+def _out(data: bytes) -> None:
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        sys.stdout.write(data.decode("ascii"))
+        sys.stdout.flush()
+
+
+def _err(token: str) -> None:
+    data = (token + "\n").encode("ascii")
+    buf = getattr(sys.stderr, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        sys.stderr.write(token + "\n")
+        sys.stderr.flush()
+
+
+def _hex64(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not _HEX64.match(value):
+        return None
+    return value.lower()
+
+
+def _scalar_truth(doc: Doc) -> bool:
+    em = doc.get("epistemic_mass")
+    if "epistemic_mass" in doc and isinstance(em, (int, float, str, bool, list)):
+        return True
+    for key in doc:
+        if str(key).lower() in _SCALAR_KEYS:
+            return True
+    extra = doc.get("extra")
+    if isinstance(extra, dict):
+        for key in extra:
+            if str(key).lower() in _SCALAR_KEYS:
+                return True
+    return False
+
+
+def _identify(doc: Doc) -> Reason:
+    profile = doc.get("profile") if "profile" in doc else None
+    schema = doc.get("schema") if "schema" in doc else None
+    if "profile" in doc and profile != PROFILE:
+        return "SCHEMA"
+    if "schema" in doc and schema != SCHEMA:
+        return "SCHEMA"
+    if profile is None and schema is None:
+        return "SCHEMA"
+    return None
+
+
+def _collect_claimant_pubkeys(doc: Doc) -> Tuple[Set[str], bool]:
+    claimant_pks: Set[str] = set()
+    mismatch = False
+
+    ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else {}
+    raw_ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
+    ident_pub = _hex64(raw_ident_pub)
+    if ident_pub:
+        claimant_pks.add(ident_pub)
+
+    for entry in _signature_entries(doc):
+        ep = _hex64(str(entry.get("pubkey") or "").strip())
+        if ep:
+            claimant_pks.add(ep)
+        exp_p = str(entry.get("explicit_pubkey") or "").strip().lower()
+        if raw_ident_pub and exp_p and exp_p != raw_ident_pub:
+            mismatch = True
+
+    sigs = doc.get("signatures")
+    if isinstance(sigs, dict):
+        raw_sp = str(sigs.get("pubkey") or "").strip().lower()
+        sp = _hex64(raw_sp)
+        if sp:
+            claimant_pks.add(sp)
+        if raw_ident_pub and raw_sp and raw_sp != raw_ident_pub:
+            mismatch = True
+
+    return claimant_pks, mismatch
+
+
+def _self_certified(doc: Doc) -> bool:
+    em = doc.get("epistemic_mass")
+    if not isinstance(em, dict):
+        return False
+    verif = em.get("m_verifiability")
+    if not isinstance(verif, dict):
+        return False
+    state = str(verif.get("state") or "").strip().upper()
+    if state not in _SETTLED and state != "CHALLENGED":
+        return False
+    claimant_pks, _ = _collect_claimant_pubkeys(doc)
+    if not claimant_pks:
+        return True
+    if state == "CHALLENGED":
+        chal_pk = _hex64(str(verif.get("challenger_pubkey") or "").strip())
+        return bool(chal_pk and chal_pk in claimant_pks)
+    raw = verif.get("verifier_pubkeys") if state == "SETTLED_BY_ORACLE" else verif.get("quorum_pubkeys")
+    if not isinstance(raw, list) or not raw:
+        return False
+    for item in raw:
+        if isinstance(item, str):
+            pk = _hex64(item.strip())
+            if pk and pk in claimant_pks:
+                return True
+    return False
+
+
+def _mass(doc: Doc) -> Reason:
+    if _scalar_truth(doc):
+        return "SCALAR_TRUTH"
+    if "epistemic_mass" not in doc or doc.get("epistemic_mass") is None:
+        return "LEGACY_NONCANONICAL"
+    em = doc.get("epistemic_mass")
+    if not isinstance(em, dict):
+        return "SCHEMA"
+    irrev = em.get("m_irreversibility")
+    verif = em.get("m_verifiability")
+    if not isinstance(irrev, dict) or not isinstance(verif, dict):
+        return "SCHEMA"
+    if irrev.get("params_version") != PARAMS_VERSION:
+        return "LEGACY_NONCANONICAL"
+    for key in ("confirmations_btc", "fee_sats", "fidelity_bond_sats"):
+        val = irrev.get(key)
+        if type(val) is not int or val < 0:
+            return "SCHEMA"
+    score = irrev.get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or score < 0:
+        return "SCHEMA"
+    state = str(verif.get("state") or "").strip().upper()
+    if state not in _V_STATES:
+        return "SCHEMA"
+    if state == "UNVERIFIED" and UNVERIFIED_NOTICE not in str(verif.get("notice") or ""):
+        return "SCHEMA"
+    if _self_certified(doc):
+        return "SELF_CERTIFIED"
+    ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else None
+    claimant_pks, _ = _collect_claimant_pubkeys(doc)
+    c_sha = _hex64(doc.get("content_sha256"))
+    b_digest = compute_bundle_digest(doc)
+    errs, _notes = validate_epistemic_mass_section(
+        em,
+        identity=ident,
+        claimant_pubkeys=sorted(claimant_pks),
+        bundle_digest=b_digest,
+        content_sha256=c_sha,
+    )
+    if errs:
+        blob = " ".join(errs)
+        if "Anti-Self-Certification" in blob:
+            return "SELF_CERTIFIED"
+        if "score mismatch" in blob:
+            return "SCORE_MISMATCH"
+        if (
+            "signature" in blob.lower()
+            or "verifier_sigs" in blob
+            or "quorum_sigs" in blob
+            or "challenger_sig" in blob
+            or "bundle_digest" in blob
+        ):
+            return "SIGNATURE"
+        return "SCHEMA"
+    return None
+
+
+def _seal_block(doc: Doc) -> Union[Reason, Dict[str, Any]]:
+    if not isinstance(doc.get("content_utf8"), str):
+        return "SCHEMA"
+    sha = _hex64(doc.get("content_sha256"))
+    blake = _hex64(doc.get("content_blake2b"))
+    seal = doc.get("seal")
+    if sha is None or blake is None or not isinstance(seal, dict):
+        return "SCHEMA"
+    height = seal.get("height_a")
+    if type(height) is not int or height < 0:
+        return "SCHEMA"
+    hash_a = _hex64(seal.get("hash_a"))
+    if hash_a is None:
+        return "SCHEMA"
+    if not isinstance(seal.get("glyph"), str) or not isinstance(seal.get("epistemic_tag"), str):
+        return "SCHEMA"
+    seal_id = seal.get("seal_id")
+    if not isinstance(seal_id, str):
+        return "SCHEMA"
+    return {
+        "sha": sha,
+        "blake": blake,
+        "height": height,
+        "hash_a": hash_a,
+        "glyph": seal.get("glyph"),
+        "tag": seal.get("epistemic_tag"),
+        "seal_id": seal_id.lower(),
+    }
+
+
+def _hashes(doc: Doc, fields: Dict[str, Any]) -> Reason:
+    try:
+        raw = doc["content_utf8"].encode("utf-8")
+    except UnicodeEncodeError:
+        return "SCHEMA"
+    sha = hashlib.sha256(raw).hexdigest()
+    blake = hashlib.blake2b(raw, digest_size=32).hexdigest()
+    if fields["sha"] != sha or fields["blake"] != blake or fields["hash_a"] != sha:
+        return "HASH_MISMATCH"
+    return None
+
+
+def _seal_id(fields: Dict[str, Any]) -> Reason:
+    if not _SEAL.match(fields["seal_id"]):
+        return "SEAL"
+    expected = generate_blake2b_seal_id(
+        fields["height"], fields["sha"], fields["glyph"], fields["tag"]
+    )
+    if fields["seal_id"] != expected:
+        return "SEAL"
+    return None
+
+
+def _l1(doc: Doc) -> Reason:
+    l1 = doc.get("l1")
+    if l1 is None or l1 == {}:
+        return None
+    if not isinstance(l1, dict):
+        return "SCHEMA"
+    if l1.get("op_return_hex"):
+        if validate_op_return_hex(str(l1["op_return_hex"])):
+            return "SCHEMA"
+    return None
+
+
+def _signature(doc: Doc, content_sha256: str) -> Reason:
+    if "signatures" not in doc or doc.get("signatures") is None:
+        return None
+    sigs = doc.get("signatures")
+    if sigs == {}:
+        return None
+    if not isinstance(sigs, dict):
+        return "SCHEMA"
+    ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else {}
+    ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
+    sig_pub = str(sigs.get("pubkey") or "").strip().lower()
+    if ident_pub and sig_pub and ident_pub != sig_pub:
+        return "SIGNATURE"
+    sig_hex = sigs.get("schnorr_hex")
+    if sigs.get("bundle_digest"):
+        if str(sigs.get("bundle_digest") or "").strip().lower() != compute_bundle_digest(doc):
+            return "SIGNATURE"
+    if not isinstance(sig_hex, str) or not _HEX128.match(sig_hex):
+        return "SIGNATURE"
+    pub = sigs.get("pubkey") or ident.get("taproot_xonly") or ""
+    if not isinstance(pub, str) or not _HEX64.match(pub):
+        return "SIGNATURE"
+    scheme = str(sigs.get("scheme") or "").strip()
+    if scheme == BUNDLE_SIG_SCHEME_V1:
+        msg = canonical_bundle_signing_bytes(doc)
+    elif scheme == "":
+        msg = content_sha256.encode("utf-8")
+    else:
+        return "SIGNATURE"
+    try:
+        ok = verify_schnorr(
+            bytes.fromhex(pub),
+            msg,
+            bytes.fromhex(sig_hex),
+        )
+    except Exception:
+        return "SIGNATURE"
+    return None if ok else "SIGNATURE"
+
+
+def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
+    """Return (True, None) on pass or (False, reason_token) on fail."""
+    if not isinstance(doc, dict):
+        return False, "SCHEMA"
+    reason = _identify(doc)
+    if reason:
+        return False, reason
+    reason = _mass(doc)
+    if reason:
+        return False, reason
+    fields = _seal_block(doc)
+    if isinstance(fields, str):
+        return False, fields
+    reason = _hashes(doc, fields)
+    if reason:
+        return False, reason
+    reason = _seal_id(fields)
+    if reason:
+        return False, reason
+    reason = _l1(doc)
+    if reason:
+        return False, reason
+    reason = _signature(doc, fields["sha"])
+    if reason:
+        return False, reason
+    return True, None
+
+
+def check_file(path: str) -> Tuple[bool, Optional[str]]:
+    if not os.path.isfile(path):
+        return False, "USAGE"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception:
+        return False, "SCHEMA"
+    return check_document(doc)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    legacy_pl = False
+    if "--legacy-pl-check" in args:
+        legacy_pl = True
+        args.remove("--legacy-pl-check")
+
+    ok_token = b"zgodne\n" if legacy_pl else b"OK\n"
+    fail_token = b"niezgodne\n" if legacy_pl else b"FAIL\n"
+
+    if len(args) != 1 or args[0].startswith("-"):
+        _out(fail_token)
+        _err("USAGE")
+        return 1
+
+    ok, reason = check_file(args[0])
+    if ok:
+        _out(ok_token)
+        return 0
+    _out(fail_token)
+    _err(reason or "SCHEMA")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

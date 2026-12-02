@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""Veritas AI-verifiable provenance bundle (`veritas_ai_bundle_v1`).
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+
+Builds and writes integrity/provenance bundles with formal two-component
+Epistemic Mass M_E = (M_irreversibility, M_verifiability).
+Chain-neutral default: Bitcoin Mainnet (OP_RETURN / OpenTimestamps) + RFC 3161.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from typing import Any, Dict, List, Optional
+
+SCHEMA = "veritas_ai_bundle_v1"
+BUNDLE_SIG_SCHEME_V1 = "veritas/bundle-sig/v1"
+AUTHOR_COMMITMENT_FIELDS = (
+    "schema",
+    "created_at",
+    "content_sha256",
+    "content_blake2b",
+    "content_name",
+    "identity",
+    "seal",
+    "ai_claim",
+)
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def canonical_bundle_signing_bytes(bundle: Dict[str, Any]) -> bytes:
+    """Domain-separated canonical JSON preimage covering the immutable author commitment.
+
+    Two-layer envelope binding:
+      - Layer 1 (signed by author): `{schema, created_at, content_sha256, content_blake2b,
+        content_name, identity, seal, ai_claim}` -> defines canonical `bundle_digest`.
+      - Layer 2 (mutable post-signing state): `l1`, `l2`, `epistemic_mass` sit beside the
+        author's signature so Bitcoin confirmation growth and external CHALLENGED / SETTLED_*
+        attestations never invalidate the author's original signature, while external
+        verdicts bind cryptographically to `bundle_digest` (preventing claim-transplant attacks).
+    """
+    payload = {k: bundle.get(k) for k in AUTHOR_COMMITMENT_FIELDS}
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return (BUNDLE_SIG_SCHEME_V1 + "\n").encode("utf-8") + body
+
+
+def compute_bundle_digest(bundle: Dict[str, Any]) -> str:
+    """Canonical 64-hex SHA-256 digest of the author's immutable commitment envelope."""
+    return hashlib.sha256(canonical_bundle_signing_bytes(bundle)).hexdigest()
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _blake2b_file(path: str, digest_size: int = 32) -> str:
+    h = hashlib.blake2b(digest_size=digest_size)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_epistemic_mass_section(
+    *,
+    seal: Optional[Dict[str, Any]] = None,
+    l1: Optional[Dict[str, Any]] = None,
+    confirmations_btc: Optional[int] = None,
+    tip_height_btc: Optional[int] = None,
+    fidelity_bond_sats: int = 0,
+    verifiability_state: Optional[str] = None,
+    verifiability_evidence: Optional[Dict[str, Any]] = None,
+    claimant_pubkey: Optional[str] = None,
+    bundle_digest: Optional[str] = None,
+    content_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build canonical two-component `epistemic_mass` section for `veritas_ai_bundle_v1`.
+
+    Core invariant: confirmations, fees, and fidelity bonds affect `m_irreversibility`
+    only and have strictly zero effect (dM_verifiability/dM_irreversibility = 0).
+    """
+    from .veritas_engine import compute_epistemic_mass
+
+    seal_d = seal if isinstance(seal, dict) else {}
+    l1_d = l1 if isinstance(l1, dict) else {}
+
+    try:
+        fee_sats = int(l1_d.get("fee_sats") or 0)
+    except (TypeError, ValueError):
+        fee_sats = 0
+
+    if confirmations_btc is None:
+        if "confirmations_btc" in l1_d:
+            confirmations_btc = int(l1_d.get("confirmations_btc") or 0)
+        elif "confirmations" in l1_d:
+            confirmations_btc = max(0, int(l1_d.get("confirmations") or 0) - 1)
+        else:
+            confirmations_btc = 0
+
+    bond_sats = int(fidelity_bond_sats or l1_d.get("fidelity_bond_sats") or 0)
+    anchor_h = int(seal_d.get("height_b") or seal_d.get("height_a") or 0) or None
+
+    em = compute_epistemic_mass(
+        confirmations_btc=int(confirmations_btc or 0),
+        anchor_height_btc=anchor_h,
+        tip_height_btc=tip_height_btc,
+        fee_sats=fee_sats,
+        fidelity_bond_sats=bond_sats,
+        verifiability_state=verifiability_state,
+        verifiability_evidence=verifiability_evidence,
+        claimant_pubkey=claimant_pubkey,
+        bundle_digest=bundle_digest,
+        content_sha256=content_sha256,
+    )
+    return em.to_dict()
+
+
+def build_ai_bundle(
+    *,
+    content_path: Optional[str] = None,
+    content_bytes: Optional[bytes] = None,
+    content_sha256: Optional[str] = None,
+    content_blake2b: Optional[str] = None,
+    created_at: Optional[str] = None,
+    identity: Optional[Dict[str, Any]] = None,
+    seal: Optional[Dict[str, Any]] = None,
+    l2: Optional[Dict[str, Any]] = None,
+    l1: Optional[Dict[str, Any]] = None,
+    signatures: Optional[Dict[str, Any]] = None,
+    ai_claim: str = "",
+    epistemic_mass: Optional[Dict[str, Any]] = None,
+    confirmations_btc: Optional[int] = None,
+    fidelity_bond_sats: int = 0,
+    verifiability_state: Optional[str] = None,
+    verifiability_evidence: Optional[Dict[str, Any]] = None,
+    sign_privkey: Optional[bytes] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Construct a `veritas_ai_bundle_v1` dict with two-layer envelope binding (`veritas/bundle-sig/v1`)."""
+    sha = content_sha256
+    blake = content_blake2b
+    if content_path and os.path.isfile(content_path):
+        sha = sha or _sha256_file(content_path)
+        blake = blake or _blake2b_file(content_path)
+    elif content_bytes is not None:
+        sha = sha or hashlib.sha256(content_bytes).hexdigest()
+        blake = blake or hashlib.blake2b(content_bytes, digest_size=32).hexdigest()
+
+    eff_identity = dict(identity or {})
+    eff_sigs = dict(signatures or {}) if isinstance(signatures, dict) else (signatures or {})
+    signer_pub_hex: Optional[str] = None
+
+    if sign_privkey is not None and sha:
+        from .crypto_core import xonly_pubkey_from_privkey
+
+        signer_pub_hex = xonly_pubkey_from_privkey(sign_privkey).hex()
+        eff_identity.setdefault("taproot_xonly", signer_pub_hex)
+
+    eff_seal = dict(seal or {})
+    if not eff_seal.get("seal_id") and sha:
+        from .veritas_engine import generate_blake2b_seal_id
+
+        eff_seal.setdefault("height_a", 0)
+        eff_seal.setdefault("hash_a", sha.lower())
+        eff_seal.setdefault("glyph", "")
+        eff_seal.setdefault("epistemic_tag", "VERITAS-LITE-V1")
+        eff_seal["seal_id"] = generate_blake2b_seal_id(
+            eff_seal["height_a"],
+            eff_seal["hash_a"],
+            eff_seal["glyph"],
+            eff_seal["epistemic_tag"],
+        )
+
+    eff_l1 = l1 or {"txid": None, "rail": "none", "intent": "notary"}
+
+    bundle: Dict[str, Any] = {
+        "schema": SCHEMA,
+        "created_at": created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "content_sha256": (sha or "").lower(),
+        "content_blake2b": (blake or "").lower(),
+        "identity": eff_identity,
+        "seal": eff_seal,
+        "l2": l2 or {},
+        "l1": eff_l1,
+        "epistemic_mass": {},
+        "signatures": eff_sigs,
+        "ai_claim": ai_claim or "",
+    }
+    if content_path:
+        bundle["content_name"] = os.path.basename(content_path)
+    if extra:
+        bundle["extra"] = extra
+
+    b_digest = compute_bundle_digest(bundle)
+
+    if epistemic_mass is None:
+        epistemic_mass = build_epistemic_mass_section(
+            seal=eff_seal,
+            l1=eff_l1,
+            confirmations_btc=confirmations_btc,
+            fidelity_bond_sats=fidelity_bond_sats,
+            verifiability_state=verifiability_state,
+            verifiability_evidence=verifiability_evidence,
+            claimant_pubkey=str(eff_identity.get("taproot_xonly") or "").strip() or None,
+            bundle_digest=b_digest,
+            content_sha256=(sha or "").lower() or None,
+        )
+    bundle["epistemic_mass"] = epistemic_mass
+
+    if sign_privkey is not None and sha and signer_pub_hex:
+        from .crypto_core import sign_schnorr
+
+        envelope_bytes = canonical_bundle_signing_bytes(bundle)
+        sig_hex = sign_schnorr(sign_privkey, envelope_bytes).hex()
+        if isinstance(bundle["signatures"], dict):
+            bundle["signatures"]["scheme"] = BUNDLE_SIG_SCHEME_V1
+            bundle["signatures"]["bundle_digest"] = b_digest
+            bundle["signatures"]["pubkey"] = signer_pub_hex
+            bundle["signatures"]["schnorr_hex"] = sig_hex
+
+    return bundle
+
+
+def write_ai_bundle(bundle: Dict[str, Any], out_path: str) -> str:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(bundle, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return out_path
+
+
+def validate_ai_bundle_structure(bundle: Dict[str, Any]) -> List[str]:
+    """Structural checks only (no crypto verification). Returns list of errors."""
+    errs: List[str] = []
+    if not isinstance(bundle, dict):
+        return ["bundle is not a JSON object"]
+    if bundle.get("schema") != SCHEMA:
+        errs.append(f"schema != {SCHEMA}")
+    sha = str(bundle.get("content_sha256") or "")
+    if not sha:
+        errs.append("missing content_sha256")
+    elif not _HEX64.match(sha):
+        errs.append("content_sha256 is not a valid 64-char hex SHA-256")
+    if "identity" not in bundle:
+        errs.append("missing identity")
+    if "seal" not in bundle:
+        errs.append("missing seal")
+    return errs

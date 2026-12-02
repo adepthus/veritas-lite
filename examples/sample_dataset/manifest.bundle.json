@@ -1,0 +1,44 @@
+{
+  "schema": "veritas_ai_bundle_v1",
+  "created_at": "2026-11-30T21:14:49Z",
+  "content_sha256": "772f4ed93bf6644f018ada0f5a29c9af7fe19001878ee11b8c8cccd7680a0740",
+  "content_blake2b": "23ea067b39061ac2ba17d63845d8cf3bdf3c56db65870f8b1accd79c52376afa",
+  "identity": {},
+  "seal": {
+    "height_a": 0,
+    "hash_a": "772f4ed93bf6644f018ada0f5a29c9af7fe19001878ee11b8c8cccd7680a0740",
+    "glyph": "",
+    "epistemic_tag": "VERITAS-LITE-V1",
+    "seal_id": "blake2b_82ebf4a04785ecca86f2d0e4c92adae168313a87a11efecbe29d37e65cff3159"
+  },
+  "l2": {},
+  "l1": {
+    "txid": null,
+    "rail": "none",
+    "intent": "notary"
+  },
+  "epistemic_mass": {
+    "m_irreversibility": {
+      "score": 0.0,
+      "unit": "veritas_pow_commitment_index_l3",
+      "params_version": "irreversibility_params_v1",
+      "depth_convention": "delta_h = max(0, h_tip - h_anchor)",
+      "confirmations_btc": 0,
+      "confirmations_xtb": 0,
+      "dual_rail_final": false,
+      "fee_sats": 0,
+      "fidelity_bond_sats": 0,
+      "semantics": "Ordering index (not a physical unit) of the cost of revising the public commitment, computed from the currently observed tips. Does NOT measure truth of content."
+    },
+    "m_verifiability": {
+      "state": "UNVERIFIED",
+      "mechanism": null,
+      "evidence_ref": null,
+      "notice": "UNVERIFIED CONTENT: PoW anchor proves commitment irreversibility only, not semantic truth."
+    },
+    "warning_unverified": true
+  },
+  "signatures": {},
+  "ai_claim": "Frozen sample safety evaluation corpus v1",
+  "content_name": "manifest.json"
+}

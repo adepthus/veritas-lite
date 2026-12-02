@@ -1,0 +1,497 @@
+# -*- coding: utf-8 -*-
+"""Robot Node Supervisor: Secure Arming Gate, Telemetry Merkle Batcher & Mission Gate.
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+
+Functional Safety Boundary:
+  Layer 0 hardware safety (physical E-Stop, Safety PLC / RTOS < 10 ms torque/speed
+  limits, LiDAR safety zones) lives strictly OUTSIDE Veritas / Python. This module
+  governs only the Cyber-Trust & Mission Accountability plane:
+    - Secure Arming Gate (`verify_and_arm`),
+    - Pre-Execution Mission Gate (`VeritasToolGate` + `policy_fn`),
+    - Offline Peer Cross-Witnessing & Equivocation Detection (`witness_peer_tip`),
+    - M-of-N Quarantine Quorum (`ingest_quarantine_votes` -> `on_safe_stop` callback).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+
+from ..._file_lock import _sidecar_file_lock
+from ...agent_gate import PreExecutionGateError, VeritasToolGate, _canonical_json_bytes
+from ...timestamp_engine import MERKLE_LEAF_PREFIX, MERKLE_NODE_PREFIX, merkle_sha256
+from ...veritas_ai_verify import verify_bundle_dict
+from ...veritas_iteration_loop import (
+    GENESIS_PARENT_HASH,
+    IterationStep,
+    append_step_jsonl,
+    load_chain_jsonl,
+    sha256_hex,
+)
+from ...veritas_manifest import build_manifest, manifest_bytes, write_manifest
+from .fleet_roster import is_authorized_member, verify_fleet_roster
+from .mesh_protocol import (
+    EquivocationProof,
+    PeerWitnessReceipt,
+    QuarantineDecision,
+    QuarantineVote,
+    TipGossip,
+    create_peer_witness_receipt,
+    create_quarantine_vote,
+    create_tip_gossip,
+    evaluate_quarantine_decision,
+    verify_equivocation_proof,
+    verify_tip_gossip,
+)
+from .signer_backend import BIP340SoftwareSigner, normalize_hex64
+
+
+def compute_merkle_root(leaves: Sequence[bytes]) -> bytes:
+    """Compute an RFC 6962 domain-separated SHA-256 Merkle root (`0x00` leaf / `0x01` node).
+
+    Promotes any unpaired odd node upward without duplication (no CVE-2012-2459 malleability).
+    Compatible 1:1 with `veritas_lite.timestamp_engine.merkle_sha256`.
+    """
+    if not leaves:
+        raise ValueError("Cannot compute Merkle root over empty leaf sequence")
+    level: List[bytes] = []
+    for raw in leaves:
+        if not isinstance(raw, (bytes, bytearray)):
+            raise TypeError("Merkle leaves must be bytes")
+        level.append(merkle_sha256(bytes(raw), []))
+
+    while len(level) > 1:
+        next_level: List[bytes] = []
+        for idx in range(0, len(level), 2):
+            if idx + 1 < len(level):
+                combined = hashlib.sha256(MERKLE_NODE_PREFIX + level[idx] + level[idx + 1]).digest()
+                next_level.append(combined)
+            else:
+                next_level.append(level[idx])
+        level = next_level
+    return level[0]
+
+
+def merkle_inclusion_proof(leaves: Sequence[bytes], index: int) -> List[Tuple[str, bytes]]:
+    """Build an inclusion proof for `leaves[index]` directly verifiable via `merkle_sha256(leaf, proof)`."""
+    if not leaves:
+        raise ValueError("Cannot build Merkle proof over empty leaf sequence")
+    if type(index) is not int or not (0 <= index < len(leaves)):
+        raise IndexError(f"Leaf index {index!r} out of range [0, {len(leaves)})")
+
+    level: List[bytes] = [merkle_sha256(bytes(raw), []) for raw in leaves]
+    pos = index
+    steps: List[Tuple[str, bytes]] = []
+    while len(level) > 1:
+        next_level: List[bytes] = []
+        for idx in range(0, len(level), 2):
+            if idx + 1 < len(level):
+                left, right = level[idx], level[idx + 1]
+                if pos == idx:
+                    steps.append(("right", right))
+                    pos = len(next_level)
+                elif pos == idx + 1:
+                    steps.append(("left", left))
+                    pos = len(next_level)
+                next_level.append(hashlib.sha256(MERKLE_NODE_PREFIX + left + right).digest())
+            else:
+                if pos == idx:
+                    pos = len(next_level)
+                next_level.append(level[idx])
+        level = next_level
+    return steps
+
+
+class TelemetryMerkleBatcher:
+    """In-RAM high-frequency telemetry batcher rolling samples into one RFC 6962 Merkle root."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._leaves: List[bytes] = []
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._leaves)
+
+    def record_sample(self, sample_dict: Mapping[str, Any]) -> int:
+        """Buffer one canonicalized telemetry sample in RAM (zero disk I/O)."""
+        if not isinstance(sample_dict, Mapping):
+            raise TypeError("sample_dict must be a mapping")
+        encoded = _canonical_json_bytes(dict(sample_dict))
+        with self._lock:
+            self._leaves.append(encoded)
+            return len(self._leaves)
+
+    def flush_root(self) -> Tuple[str, int]:
+        """Compute the 64-hex RFC 6962 Merkle root over buffered samples and clear the buffer."""
+        with self._lock:
+            if not self._leaves:
+                raise ValueError("TelemetryMerkleBatcher has no buffered samples to flush")
+            leaves = list(self._leaves)
+            self._leaves.clear()
+        root_hex = compute_merkle_root(leaves).hex()
+        return root_hex, len(leaves)
+
+
+def _append_jsonl_locked(path: str, record: Mapping[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    line = (json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    with _sidecar_file_lock(path):
+        with open(path, "a+b") as f:
+            f.seek(0, os.SEEK_END)
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+class RobotNodeSupervisor:
+    """Cyber-trust supervisor for a single autonomous robot node in a Veritas Robot Mesh."""
+
+    def __init__(
+        self,
+        *,
+        robot_id: str,
+        work_dir: str,
+        privkey: Union[bytes, bytearray, BIP340SoftwareSigner],
+        fleet_roster: Mapping[str, Any],
+        operator_pubkey: str,
+        on_safe_stop: Optional[Callable[[str, str], None]] = None,
+        extra_policy_fn: Optional[Callable[[str, Dict[str, Any], str, str], bool]] = None,
+    ) -> None:
+        if not isinstance(robot_id, str) or not robot_id.strip():
+            raise ValueError("robot_id must be a non-empty string")
+        if not isinstance(work_dir, str) or not work_dir.strip():
+            raise ValueError("work_dir must be a non-empty directory path")
+
+        self.robot_id = robot_id.strip()
+        self.work_dir = os.path.abspath(work_dir)
+        os.makedirs(self.work_dir, exist_ok=True)
+
+        if isinstance(privkey, BIP340SoftwareSigner):
+            self.signer = privkey
+        elif isinstance(privkey, (bytes, bytearray)):
+            self.signer = BIP340SoftwareSigner(bytes(privkey))
+        else:
+            raise TypeError("privkey must be 32-byte bytes or BIP340SoftwareSigner")
+        self._privkey = self.signer.raw_privkey_bytes()
+        self.pubkey_hex = self.signer.pubkey_hex()
+
+        self.fleet_roster: Dict[str, Any] = json.loads(json.dumps(dict(fleet_roster)))
+        self.operator_pubkey = normalize_hex64(operator_pubkey, "operator_pubkey")
+        self.on_safe_stop = on_safe_stop
+        self._extra_policy_fn = extra_policy_fn
+
+        self.armed: bool = False
+        self.quarantined: bool = False
+        self.isolated_peers: Set[str] = set()
+        self._lock = threading.RLock()
+        self._observed_tips: Dict[Tuple[str, int], TipGossip] = {}
+        self._quarantine_votes: List[QuarantineVote] = []
+        self.telemetry = TelemetryMerkleBatcher()
+
+        self.flight_recorder_path = os.path.join(self.work_dir, "flight_recorder.jsonl")
+        self.peer_receipts_path = os.path.join(self.work_dir, "peer_receipts.jsonl")
+        self.equivocation_proofs_path = os.path.join(self.work_dir, "equivocation_proofs.jsonl")
+        self.quarantine_log_path = os.path.join(self.work_dir, "quarantine_log.jsonl")
+        self.boot_manifest_path = os.path.join(self.work_dir, "boot_manifest.json")
+
+        self.gate = VeritasToolGate(
+            self.flight_recorder_path,
+            privkey=self._privkey,
+            require_signed_precommit=True,
+            policy_fn=self._mission_policy,
+        )
+
+    def _trigger_safe_stop(self, reason: str, evidence_hash: str) -> None:
+        if self.on_safe_stop is not None:
+            self.on_safe_stop(reason, evidence_hash)
+
+    def _mission_policy(
+        self,
+        tool_name: str,
+        args_payload: Dict[str, Any],
+        hypothesis: str,
+        falsifier: str,
+    ) -> bool:
+        with self._lock:
+            if not self.armed or self.quarantined:
+                return False
+        if self._extra_policy_fn is not None:
+            return bool(self._extra_policy_fn(tool_name, args_payload, hypothesis, falsifier))
+        return True
+
+    def verify_and_arm(self, software_dir: str, boot_bundle_path: str) -> bool:
+        """Secure Arming Gate: verify FleetRoster + live software manifest against operator bundle.
+
+        Fail-closed: ANY mismatch, revoked key, invalid signature, or non-operator signer
+        disarms the node, calls `on_safe_stop`, and raises `PreExecutionGateError`.
+        """
+        with self._lock:
+            self.armed = False
+
+            def _halt(reason: str, detail: str, ev_seed: str) -> None:
+                self.armed = False
+                ev_hash = sha256_hex(f"{reason}:{ev_seed}")
+                self._trigger_safe_stop(reason, ev_hash)
+                raise PreExecutionGateError(f"Arming refused ({reason}): {detail}")
+
+            if self.quarantined:
+                _halt("ARMING_QUARANTINED", "node is quarantined", self.pubkey_hex)
+
+            ok_roster, roster_errs = verify_fleet_roster(
+                self.fleet_roster, expected_operator_pubkey=self.operator_pubkey
+            )
+            if not ok_roster:
+                _halt("ROSTER_INVALID", "; ".join(roster_errs), json.dumps(roster_errs))
+
+            if not is_authorized_member(self.fleet_roster, self.pubkey_hex):
+                _halt("NODE_REVOKED_OR_UNAUTHORIZED", "robot pubkey not active in fleet_roster", self.pubkey_hex)
+
+            try:
+                live_manifest = build_manifest(software_dir)
+                live_raw = manifest_bytes(live_manifest)
+            except Exception as exc:
+                _halt("BOOT_MANIFEST_ERROR", str(exc), str(software_dir))
+
+            try:
+                with open(boot_bundle_path, "r", encoding="utf-8") as f:
+                    boot_bundle = json.load(f)
+            except Exception as exc:
+                _halt("BOOT_BUNDLE_READ_ERROR", str(exc), str(boot_bundle_path))
+
+            tmp_manifest_path: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    suffix=".manifest.json",
+                    dir=self.work_dir,
+                    delete=False,
+                ) as tf:
+                    tf.write(live_raw)
+                    tmp_manifest_path = tf.name
+
+                errs, _notes = verify_bundle_dict(
+                    boot_bundle,
+                    content_path=tmp_manifest_path,
+                    require_signature=True,
+                    require_envelope_signature=True,
+                    require_canonical_mass=True,
+                )
+            finally:
+                if tmp_manifest_path and os.path.exists(tmp_manifest_path):
+                    try:
+                        os.unlink(tmp_manifest_path)
+                    except OSError:
+                        pass
+
+            if errs:
+                _halt(
+                    "BOOT_INTEGRITY_FAILED",
+                    "; ".join(errs),
+                    sha256_hex(live_raw),
+                )
+
+            ident = boot_bundle.get("identity") if isinstance(boot_bundle.get("identity"), dict) else {}
+            sigs = boot_bundle.get("signatures") if isinstance(boot_bundle.get("signatures"), dict) else {}
+            ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
+            sig_pub = str(sigs.get("pubkey") or ident_pub).strip().lower()
+            if ident_pub != self.operator_pubkey or sig_pub != self.operator_pubkey:
+                _halt(
+                    "BOOT_SIGNER_NOT_OPERATOR",
+                    f"boot bundle signer {sig_pub[:16]}... != operator_pubkey {self.operator_pubkey[:16]}...",
+                    sig_pub or "missing",
+                )
+
+            write_manifest(live_manifest, self.boot_manifest_path)
+            self.armed = True
+            return True
+
+    def commit_telemetry_epoch(
+        self,
+        *,
+        hypothesis: str = "Commit buffered high-frequency telemetry Merkle root",
+        falsifier: str = "Merkle root must match buffered telemetry leaves",
+    ) -> Tuple[IterationStep, str, int]:
+        """Flush buffered RAM telemetry into one signed Flight Recorder step."""
+        with self._lock:
+            if not self.armed or self.quarantined:
+                raise PreExecutionGateError("Cannot commit telemetry while disarmed or quarantined")
+            root_hex, count = self.telemetry.flush_root()
+            in_hash = sha256_hex(f"veritas/telemetry-epoch/v1:{self.robot_id}:{count}")
+            proc_hash = sha256_hex("veritas/telemetry-merkle-flush/v1")
+            step = append_step_jsonl(
+                self.flight_recorder_path,
+                hypothesis=hypothesis,
+                falsifier=falsifier,
+                input_sha256=in_hash,
+                procedure_sha256=proc_hash,
+                output_sha256=root_hex,
+                privkey=self._privkey,
+                require_signatures=True,
+                expected_pubkey=self.pubkey_hex,
+            )
+            return step, root_hex, count
+
+    def latest_tip(self) -> Tuple[int, str]:
+        """Return `(step_index, rolling_hash)` of the latest local Flight Recorder step."""
+        steps = load_chain_jsonl(self.flight_recorder_path)
+        if not steps:
+            return 0, GENESIS_PARENT_HASH
+        last = steps[-1]
+        return last.index, last.rolling_hash
+
+    def emit_tip_gossip(self) -> TipGossip:
+        """Broadcast a signed `TipGossip` for the node's latest Flight Recorder step."""
+        with self._lock:
+            steps = load_chain_jsonl(self.flight_recorder_path)
+            if not steps:
+                raise PreExecutionGateError("Cannot emit TipGossip: flight recorder has no sealed steps")
+            last = steps[-1]
+            return create_tip_gossip(
+                self.signer,
+                robot_id=self.robot_id,
+                step_index=last.index,
+                rolling_hash=last.rolling_hash,
+            )
+
+    def witness_peer_tip(
+        self,
+        tip: TipGossip,
+        *,
+        anchor_in_flight_recorder: bool = False,
+    ) -> Tuple[Optional[PeerWitnessReceipt], Optional[EquivocationProof], Optional[QuarantineVote]]:
+        """Process a peer's `TipGossip`: verify roster/signature, detect equivocation, or issue receipt.
+
+        Returns `(receipt, equivocation_proof, quarantine_vote)`.
+        - Unauthorized, revoked, isolated, self-witnessed, or badly signed tips raise `ValueError`.
+        - Conflicting valid tips at the same `(pubkey, step_index)` return `(None, proof, vote)`.
+        - Valid non-conflicting tips return `(receipt, None, None)`.
+        """
+        with self._lock:
+            ok_tip, msg_tip = verify_tip_gossip(tip, roster=self.fleet_roster)
+            if not ok_tip:
+                raise ValueError(f"Rejected peer TipGossip: {msg_tip}")
+
+            peer_pk = tip.pubkey.strip().lower()
+            if peer_pk == self.pubkey_hex:
+                raise ValueError("Anti-Self-Witnessing violation: cannot witness own TipGossip")
+            if peer_pk in self.isolated_peers:
+                raise ValueError(f"Rejected TipGossip from quarantined/isolated peer {peer_pk[:16]}...")
+
+            key = (peer_pk, tip.step_index)
+            prev = self._observed_tips.get(key)
+            if prev is not None and prev.rolling_hash.strip().lower() != tip.rolling_hash.strip().lower():
+                proof = EquivocationProof(
+                    target_pubkey=peer_pk,
+                    step_index=tip.step_index,
+                    tip_a=prev,
+                    tip_b=tip,
+                )
+                ok_proof, proof_msg = verify_equivocation_proof(proof)
+                if not ok_proof:
+                    raise ValueError(f"Internal equivocation proof error: {proof_msg}")
+                _append_jsonl_locked(self.equivocation_proofs_path, proof.to_dict())
+
+                vote = create_quarantine_vote(
+                    self.signer,
+                    voter_id=self.robot_id,
+                    target_pubkey=peer_pk,
+                    reason="EQUIVOCATION",
+                    evidence_sha256=proof.digest_sha256(),
+                )
+                self._quarantine_votes.append(vote)
+                _append_jsonl_locked(self.quarantine_log_path, vote.to_dict())
+                return None, proof, vote
+
+            self._observed_tips[key] = tip
+            _, local_tip = self.latest_tip()
+            receipt = create_peer_witness_receipt(
+                self.signer,
+                witness_id=self.robot_id,
+                tip=tip,
+                witness_local_tip=local_tip,
+            )
+            _append_jsonl_locked(self.peer_receipts_path, receipt.to_dict())
+
+            if anchor_in_flight_recorder and self.armed and not self.quarantined:
+                append_step_jsonl(
+                    self.flight_recorder_path,
+                    hypothesis=f"[WITNESS:{tip.robot_id}#{tip.step_index}] cross-witnessed peer rolling_hash",
+                    falsifier="peer must not equivocate at this step_index",
+                    input_sha256=tip.rolling_hash,
+                    procedure_sha256=sha256_hex("veritas/mesh-witness-anchor/v1"),
+                    output_sha256=sha256_hex(json.dumps(receipt.to_dict(), sort_keys=True)),
+                    privkey=self._privkey,
+                    require_signatures=True,
+                    expected_pubkey=self.pubkey_hex,
+                )
+
+            return receipt, None, None
+
+    def ingest_quarantine_votes(
+        self,
+        votes: Sequence[QuarantineVote],
+        *,
+        target_pubkey: Optional[str] = None,
+    ) -> QuarantineDecision:
+        """Ingest M-of-N quarantine votes and enforce isolation / Layer 0 SAFE_STOP on quorum."""
+        with self._lock:
+            resolved_target = target_pubkey
+            if resolved_target is None:
+                for v in votes:
+                    if isinstance(v, QuarantineVote) and v.target_pubkey:
+                        resolved_target = v.target_pubkey
+                        break
+            if not resolved_target:
+                raise ValueError("target_pubkey is required when votes list is empty")
+            t_pub = normalize_hex64(resolved_target, "target_pubkey")
+
+            for v in votes:
+                if isinstance(v, QuarantineVote):
+                    self._quarantine_votes.append(v)
+
+            decision = evaluate_quarantine_decision(
+                self._quarantine_votes,
+                self.fleet_roster,
+                t_pub,
+                expected_operator_pubkey=self.operator_pubkey,
+            )
+            _append_jsonl_locked(
+                self.quarantine_log_path,
+                {
+                    "target_pubkey": decision.target_pubkey,
+                    "quarantined": decision.quarantined,
+                    "approving_pubkeys": decision.approving_pubkeys,
+                    "triggered_by_operator": decision.triggered_by_operator,
+                },
+            )
+
+            if decision.quarantined:
+                ev_seed = sha256_hex(
+                    json.dumps(
+                        {
+                            "target": t_pub,
+                            "approvers": decision.approving_pubkeys,
+                        },
+                        sort_keys=True,
+                    )
+                )
+                if t_pub == self.pubkey_hex:
+                    self.quarantined = True
+                    self.armed = False
+                    self._trigger_safe_stop("QUARANTINE_QUORUM", ev_seed)
+                else:
+                    self.isolated_peers.add(t_pub)
+            return decision

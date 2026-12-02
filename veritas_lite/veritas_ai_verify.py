@@ -1,0 +1,605 @@
+# -*- coding: utf-8 -*-
+"""Fail-closed verifier for `veritas_ai_bundle_v1`.
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+
+Verifies:
+  - Bundle structure and content hashes (SHA-256 + BLAKE2b-256 against --content),
+  - Deterministic seal_id reconstruction,
+  - BIP-340 Schnorr two-layer envelope signatures (`veritas/bundle-sig/v1`):
+      * Layer 1 (author commitment): `AUTHOR_COMMITMENT_FIELDS` (`schema`, `created_at`,
+        `content_sha256`, `content_blake2b`, `content_name`, `identity`, `seal`, `ai_claim`)
+        -> defines canonical `bundle_digest`, signed by the author,
+      * Layer 2 (mutable post-signing state): `l1`, `l2`, and `epistemic_mass` sit beside
+        the author's signature so chain depth growth and external CHALLENGED / SETTLED_*
+        attestations (bound cryptographically to `bundle_digest`) never invalidate the author
+        signature,
+      * Explicit legacy content-hash-only fallback (rejected under `--require-envelope-signature`),
+  - Canonical Bitcoin Mainnet OP_RETURN scripts when present in `l1.op_return_hex`,
+  - Two-component Epistemic Mass M_E = (M_irreversibility, M_verifiability):
+      * deterministically recomputes `m_irreversibility.score` for known `params_version`,
+      * cryptographically verifies BIP-340 verifier/quorum/challenger attestations,
+      * rejects forbidden scalar truth keys (SCALAR_TRUTH),
+      * enforces Anti-Self-Certification and external evidence v1,
+      * rejects deriving verifiability from PoW / block height / anchor depth,
+      * marks unversioned or missing mass as LEGACY_NONCANONICAL (fails under --require-canonical-mass).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from .veritas_ai_bundle import (
+    BUNDLE_SIG_SCHEME_V1,
+    SCHEMA,
+    canonical_bundle_signing_bytes,
+    compute_bundle_digest,
+    validate_ai_bundle_structure,
+)
+from .veritas_engine import (
+    IRREVERSIBILITY_PARAMS_BY_VERSION,
+    SETTLED_VERIFIABILITY_STATES,
+    UNVERIFIED_CONTENT_NOTICE,
+    VALID_VERIFIABILITY_STATES,
+    VerifiabilityState,
+    external_trust_notice,
+    format_epistemic_mass_report,
+    validate_verifiability_evidence,
+    verify_irreversibility_score,
+)
+
+EPISTEMIC_MASS_STATUS_CANONICAL = "CANONICAL"
+EPISTEMIC_MASS_STATUS_LEGACY = "LEGACY_NONCANONICAL"
+EPISTEMIC_MASS_STATUS_INVALID = "INVALID"
+
+LEGACY_NONCANONICAL_NOTE = (
+    "epistemic_mass_status=LEGACY_NONCANONICAL: bundle lacks a two-component epistemic_mass section "
+    "(or known params_version); mass is NOT canonical."
+)
+
+_SCALAR_MASS_KEYS = frozenset({
+    "mass",
+    "truth",
+    "truth_score",
+    "truth_value",
+    "truth_mass",
+    "epistemic_score",
+    "epistemic_truth",
+    "m_e",
+})
+
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX_EVEN = re.compile(r"^[0-9a-fA-F]+$")
+_NOTARY_SEAL = re.compile(r"^VERITAS-([0-9A-F]{8})-\d+$")
+
+
+def validate_op_return_hex(opr_hex: str) -> List[str]:
+    """Validate canonical Bitcoin Mainnet OP_RETURN script hex (1..80 B data / <= 83 B script)."""
+    errs: List[str] = []
+    h = str(opr_hex or "").strip().lower()
+    if not h:
+        return ["op_return_hex is empty"]
+    if len(h) % 2 != 0 or not _HEX_EVEN.match(h):
+        return ["op_return_hex is not valid hex"]
+    if not h.startswith("6a"):
+        return ["op_return_hex does not start with OP_RETURN (0x6a)"]
+    if len(h) > 166:
+        return [f"op_return_hex exceeds 83-byte standard limit ({len(h) // 2} B > 83 B)"]
+    script_bytes = bytes.fromhex(h)
+    if len(script_bytes) < 3:
+        return ["op_return_hex payload is empty (requires 1..80 bytes)"]
+    op1 = script_bytes[1]
+    if 1 <= op1 <= 75:
+        if len(script_bytes) != 2 + op1:
+            errs.append("op_return_hex pushdata length mismatch (direct push 1..75 B)")
+    elif op1 == 0x4C:
+        if len(script_bytes) < 4:
+            errs.append("op_return_hex truncated OP_PUSHDATA1")
+        else:
+            dlen = script_bytes[2]
+            if not (76 <= dlen <= 80) or len(script_bytes) != 3 + dlen:
+                errs.append("op_return_hex invalid OP_PUSHDATA1 range (expected 76..80 B)")
+    else:
+        errs.append("op_return_hex uses non-canonical push opcode")
+    return errs
+
+
+def validate_epistemic_mass_section(
+    epistemic_mass: Any,
+    *,
+    seal: Optional[Dict[str, Any]] = None,
+    l1: Optional[Dict[str, Any]] = None,
+    identity: Optional[Dict[str, Any]] = None,
+    claimant_pubkey: Optional[str] = None,
+    claimant_pubkeys: Optional[Sequence[str]] = None,
+    bundle_digest: Optional[str] = None,
+    content_sha256: Optional[str] = None,
+) -> Tuple[List[str], List[str]]:
+    """Validate two-component `epistemic_mass`, recompute `score`, and enforce BIP-340 attestations."""
+    errs: List[str] = []
+    notes: List[str] = []
+
+    eff_claimant_pk = str(
+        claimant_pubkey
+        or (identity.get("taproot_xonly") if isinstance(identity, dict) else "")
+        or ""
+    ).strip() or None
+
+    eff_claimant_set: Set[str] = set()
+    for raw_pk in (
+        claimant_pubkey,
+        identity.get("taproot_xonly") if isinstance(identity, dict) else None,
+    ):
+        s_pk = str(raw_pk or "").strip().lower()
+        if s_pk and _HEX64.match(s_pk):
+            eff_claimant_set.add(s_pk)
+    if claimant_pubkeys is not None:
+        if isinstance(claimant_pubkeys, str):
+            s_pk = claimant_pubkeys.strip().lower()
+            if s_pk and _HEX64.match(s_pk):
+                eff_claimant_set.add(s_pk)
+        else:
+            for raw_pk in claimant_pubkeys:
+                s_pk = str(raw_pk or "").strip().lower()
+                if s_pk and _HEX64.match(s_pk):
+                    eff_claimant_set.add(s_pk)
+    eff_claimant_pks = sorted(eff_claimant_set)
+
+    if epistemic_mass is None:
+        notes.append(LEGACY_NONCANONICAL_NOTE)
+        return errs, notes
+
+    if isinstance(epistemic_mass, (int, float, str, bool, list)):
+        errs.append(
+            "epistemic_mass: forbidden scalar value — requires two-component decomposition "
+            "(m_irreversibility, m_verifiability); PoW measures commitment irreversibility only."
+        )
+        return errs, notes
+
+    if not isinstance(epistemic_mass, dict):
+        errs.append("epistemic_mass: expected JSON object with m_irreversibility and m_verifiability")
+        return errs, notes
+
+    if "m_irreversibility" not in epistemic_mass or "m_verifiability" not in epistemic_mass:
+        errs.append(
+            "epistemic_mass: missing required decomposition into 'm_irreversibility' and 'm_verifiability'"
+        )
+        return errs, notes
+
+    irrev = epistemic_mass.get("m_irreversibility")
+    verif = epistemic_mass.get("m_verifiability")
+
+    if not isinstance(irrev, dict):
+        errs.append("epistemic_mass.m_irreversibility: expected JSON object")
+        return errs, notes
+    if not isinstance(verif, dict):
+        errs.append("epistemic_mass.m_verifiability: expected JSON object")
+        return errs, notes
+
+    missing_irrev = False
+    for k in ("confirmations_btc", "fee_sats", "fidelity_bond_sats"):
+        if k not in irrev:
+            errs.append(f"epistemic_mass.m_irreversibility: missing required field '{k}'")
+            missing_irrev = True
+
+    score_valid = True
+    try:
+        raw_score = irrev.get("score", 0.0)
+        if isinstance(raw_score, bool):
+            raise TypeError("bool is not a valid score")
+        score = float(raw_score)
+        if score < 0:
+            errs.append("epistemic_mass.m_irreversibility.score must be >= 0")
+            score_valid = False
+    except (TypeError, ValueError):
+        errs.append("epistemic_mass.m_irreversibility.score is not a number")
+        score = 0.0
+        score_valid = False
+
+    # Deterministically recompute M_irreversibility.score when params_version is known
+    if score_valid and not missing_irrev:
+        errs.extend(verify_irreversibility_score(irrev))
+
+    state = str(verif.get("state") or "").strip().upper()
+    if state not in VALID_VERIFIABILITY_STATES:
+        errs.append(
+            f"epistemic_mass.m_verifiability.state={state!r} outside {sorted(VALID_VERIFIABILITY_STATES)}"
+        )
+        return errs, notes
+
+    mechanism = str(verif.get("mechanism") or "").strip()
+    evidence_ref = str(verif.get("evidence_ref") or "").strip()
+    notice = str(verif.get("notice") or "").strip()
+
+    if state != VerifiabilityState.UNVERIFIED.value:
+        errs.extend(
+            validate_verifiability_evidence(
+                state,
+                verif,
+                claimant_pubkey=eff_claimant_pk,
+                claimant_pubkeys=eff_claimant_pks,
+                bundle_digest=bundle_digest,
+                content_sha256=content_sha256,
+            )
+        )
+    else:
+        if UNVERIFIED_CONTENT_NOTICE not in notice:
+            errs.append(
+                f"epistemic_mass.m_verifiability.notice: UNVERIFIED requires explicit notice {UNVERIFIED_CONTENT_NOTICE!r}"
+            )
+
+    if not errs:
+        if state == VerifiabilityState.UNVERIFIED.value:
+            notes.append(
+                f"epistemic_mass: m_irreversibility={score:.4f}, m_verifiability=UNVERIFIED — {UNVERIFIED_CONTENT_NOTICE}"
+            )
+        else:
+            notes.append(
+                f"epistemic_mass: m_irreversibility={score:.4f}, m_verifiability={state} "
+                f"(mechanism={mechanism}, evidence_ref={evidence_ref})"
+            )
+            if state in SETTLED_VERIFIABILITY_STATES:
+                notes.append(f"epistemic_mass: {external_trust_notice(mechanism)}")
+
+    return errs, notes
+
+
+def classify_epistemic_mass(bundle: Dict[str, Any]) -> str:
+    em = bundle.get("epistemic_mass") if isinstance(bundle, dict) else None
+    if em is None:
+        return EPISTEMIC_MASS_STATUS_LEGACY
+    if not isinstance(em, dict):
+        return EPISTEMIC_MASS_STATUS_INVALID
+    irrev = em.get("m_irreversibility")
+    if not isinstance(irrev, dict) or not isinstance(em.get("m_verifiability"), dict):
+        return EPISTEMIC_MASS_STATUS_INVALID
+    if irrev.get("params_version") not in IRREVERSIBILITY_PARAMS_BY_VERSION:
+        return EPISTEMIC_MASS_STATUS_LEGACY
+    return EPISTEMIC_MASS_STATUS_CANONICAL
+
+
+def _top_level_scalar_mass_keys(bundle: Dict[str, Any]) -> List[str]:
+    found: List[str] = [
+        str(k) for k in bundle.keys()
+        if str(k).lower() in _SCALAR_MASS_KEYS
+    ]
+    extra = bundle.get("extra")
+    if isinstance(extra, dict):
+        for k in extra.keys():
+            if str(k).lower() in _SCALAR_MASS_KEYS:
+                found.append(f"extra.{k}")
+    return found
+
+
+def _hash_file(path: str) -> Tuple[str, str]:
+    sha = hashlib.sha256()
+    b2b = hashlib.blake2b(digest_size=32)
+    with open(path, "rb") as cf:
+        for chunk in iter(lambda: cf.read(1 << 20), b""):
+            sha.update(chunk)
+            b2b.update(chunk)
+    return sha.hexdigest(), b2b.hexdigest()
+
+
+def _expected_seal_id(seal: Dict[str, Any], content_sha: str) -> Optional[str]:
+    sid = str(seal.get("seal_id") or "")
+    m = _NOTARY_SEAL.match(sid)
+    if m:
+        return f"VERITAS-{content_sha[:8].upper()}-{sid.rsplit('-', 1)[1]}"
+    glyph = seal.get("glyph")
+    tag = seal.get("epistemic_tag", seal.get("layer_tag"))
+    if glyph is None or tag is None or not seal.get("hash_a"):
+        return None
+    from . import veritas_engine as ve
+
+    dual = bool(seal.get("hash_b"))
+    args_single = (seal.get("height_a"), seal.get("hash_a"), glyph, tag)
+    args_dual = (seal.get("height_a"), seal.get("hash_a"), seal.get("height_b"), seal.get("hash_b"), glyph, tag)
+    if sid.startswith(ve.SEAL_ID_BLAKE2B_PREFIX):
+        return ve.generate_dual_blake2b_seal_id(*args_dual) if dual else ve.generate_blake2b_seal_id(*args_single)
+    if sid.startswith(ve.SEAL_ID_SHA256_PREFIX):
+        return ve.generate_dual_sha256_seal_id(*args_dual) if dual else ve.generate_sha256_seal_id(*args_single)
+    if sid.startswith("0x"):
+        return ve.generate_dual_seal_id(*args_dual) if dual else ve.generate_deterministic_seal_id(*args_single)
+    return None
+
+
+def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
+    sigs = bundle.get("signatures")
+    if sigs is None:
+        return []
+    ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
+    default_pub = str(ident.get("taproot_xonly") or "").strip()
+    entries: List[Dict[str, str]] = []
+    if isinstance(sigs, dict):
+        sig_hex = str(sigs.get("schnorr_hex") or sigs.get("sig") or "").strip()
+        explicit_pub = str(sigs.get("pubkey") or "").strip()
+        scheme = str(sigs.get("scheme") or "").strip()
+        bundle_digest = str(sigs.get("bundle_digest") or "").strip()
+        if sig_hex:
+            entries.append({
+                "sig": sig_hex,
+                "pubkey": explicit_pub or default_pub,
+                "explicit_pubkey": explicit_pub,
+                "scheme": scheme,
+                "bundle_digest": bundle_digest,
+            })
+        elif sigs:
+            entries.append({
+                "sig": "",
+                "pubkey": explicit_pub or default_pub,
+                "explicit_pubkey": explicit_pub,
+                "scheme": scheme,
+                "bundle_digest": bundle_digest,
+                "invalid": "incomplete signature metadata (non-empty signatures object missing schnorr_hex)",
+            })
+    elif isinstance(sigs, list):
+        for item in sigs:
+            if isinstance(item, dict):
+                explicit_pub = str(item.get("pubkey") or "").strip()
+                entries.append({
+                    "sig": str(item.get("sig") or item.get("schnorr_hex") or "").strip(),
+                    "pubkey": explicit_pub or default_pub,
+                    "explicit_pubkey": explicit_pub,
+                    "scheme": str(item.get("scheme") or "").strip(),
+                    "bundle_digest": str(item.get("bundle_digest") or "").strip(),
+                })
+            else:
+                entries.append({
+                    "sig": "",
+                    "pubkey": "",
+                    "explicit_pubkey": "",
+                    "scheme": "",
+                    "bundle_digest": "",
+                    "invalid": "signature entry is not an object",
+                })
+    else:
+        entries.append({
+            "sig": "",
+            "pubkey": "",
+            "explicit_pubkey": "",
+            "scheme": "",
+            "bundle_digest": "",
+            "invalid": "signatures must be a JSON object or array",
+        })
+    return entries
+
+
+def _collect_claimant_pubkeys(
+    bundle: Dict[str, Any],
+    entries: Optional[List[Dict[str, str]]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Collect all valid 64-hex claimant pubkeys from identity + signatures and detect mismatches."""
+    claimant_set: Set[str] = set()
+    mismatch_errs: List[str] = []
+
+    ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
+    ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
+    if ident_pub and _HEX64.match(ident_pub):
+        claimant_set.add(ident_pub)
+
+    sig_entries = _signature_entries(bundle) if entries is None else entries
+    for idx, e in enumerate(sig_entries):
+        ep = str(e.get("pubkey") or "").strip().lower()
+        if ep and _HEX64.match(ep):
+            claimant_set.add(ep)
+        exp_p = str(e.get("explicit_pubkey") or "").strip().lower()
+        if ident_pub and exp_p and exp_p != ident_pub:
+            mismatch_errs.append(
+                f"signatures[{idx}]: pubkey mismatch "
+                f"(signature pubkey={exp_p[:16]}... != identity.taproot_xonly={ident_pub[:16]}...)"
+            )
+
+    sigs_raw = bundle.get("signatures")
+    if isinstance(sigs_raw, dict):
+        raw_sp = str(sigs_raw.get("pubkey") or "").strip().lower()
+        if raw_sp and _HEX64.match(raw_sp):
+            claimant_set.add(raw_sp)
+        if ident_pub and raw_sp and raw_sp != ident_pub and not sig_entries:
+            mismatch_errs.append(
+                f"signatures: pubkey mismatch "
+                f"(signature pubkey={raw_sp[:16]}... != identity.taproot_xonly={ident_pub[:16]}...)"
+            )
+
+    return sorted(claimant_set), mismatch_errs
+
+
+def verify_bundle_dict(
+    bundle: Dict[str, Any],
+    content_path: Optional[str] = None,
+    require_signature: bool = False,
+    require_canonical_mass: bool = False,
+    require_envelope_signature: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """Fail-closed verification of a `veritas_ai_bundle_v1` dict.
+
+    Returns (errors, notes). Empty errors list means verification passed.
+    """
+    errs = validate_ai_bundle_structure(bundle)
+    notes: List[str] = []
+    if errs:
+        return errs, notes
+
+    c_sha = str(bundle.get("content_sha256") or "").lower()
+    c_b2b = str(bundle.get("content_blake2b") or "").lower()
+    if c_b2b and not _HEX64.match(c_b2b):
+        errs.append("content_blake2b is not a valid 64-char hex BLAKE2b-256")
+
+    if content_path:
+        try:
+            got_sha, got_b2b = _hash_file(content_path)
+        except OSError as exc:
+            errs.append(f"cannot read content file {content_path!r}: {exc}")
+        else:
+            if got_sha != c_sha:
+                errs.append(f"SHA-256 mismatch: file={got_sha} bundle={c_sha}")
+            if c_b2b and got_b2b != c_b2b:
+                errs.append(f"BLAKE2b mismatch: file={got_b2b} bundle={c_b2b}")
+            elif not c_b2b:
+                notes.append("content_blake2b absent — verified SHA-256 only")
+    else:
+        notes.append("no --content supplied: live file bytes were not re-hashed")
+
+    seal = bundle.get("seal") or {}
+    sid = str(seal.get("seal_id") or "")
+    if sid:
+        try:
+            expected = _expected_seal_id(seal, c_sha)
+        except Exception as exc:
+            errs.append(f"seal_id reconstruction error: {exc}")
+            expected = None
+        if expected is None:
+            notes.append(f"seal_id {sid!r}: not reconstructible from bundle fields")
+        elif expected != sid:
+            errs.append(f"seal_id mismatch: expected={expected} bundle={sid}")
+    else:
+        notes.append("seal_id empty")
+
+    l1 = bundle.get("l1") or {}
+    if isinstance(l1, dict) and l1.get("op_return_hex"):
+        errs.extend(validate_op_return_hex(str(l1["op_return_hex"])))
+
+    b_digest = compute_bundle_digest(bundle)
+    entries = _signature_entries(bundle)
+    claimant_pks, pk_mismatch_errs = _collect_claimant_pubkeys(bundle, entries)
+    errs.extend(pk_mismatch_errs)
+
+    em_errs, em_notes = validate_epistemic_mass_section(
+        bundle.get("epistemic_mass"),
+        seal=seal if isinstance(seal, dict) else None,
+        l1=l1 if isinstance(l1, dict) else None,
+        identity=bundle.get("identity") if isinstance(bundle.get("identity"), dict) else None,
+        claimant_pubkeys=claimant_pks,
+        bundle_digest=b_digest,
+        content_sha256=c_sha,
+    )
+    errs.extend(em_errs)
+    notes.extend(em_notes)
+
+    sigs_raw = bundle.get("signatures")
+    if isinstance(sigs_raw, dict) and not entries and sigs_raw.get("bundle_digest"):
+        claimed_bd = str(sigs_raw.get("bundle_digest") or "").strip().lower()
+        if claimed_bd != b_digest:
+            errs.append(f"signatures.bundle_digest mismatch: claimed={claimed_bd} computed={b_digest}")
+
+    for key in _top_level_scalar_mass_keys(bundle):
+        errs.append(
+            f"{key}: forbidden top-level scalar truth/mass field — use two-component epistemic_mass"
+        )
+
+    em_status = classify_epistemic_mass(bundle)
+    notes.append(f"epistemic_mass_status={em_status}")
+    if em_status == EPISTEMIC_MASS_STATUS_LEGACY and require_canonical_mass:
+        errs.append("epistemic_mass_status=LEGACY_NONCANONICAL (--require-canonical-mass enabled)")
+
+    if not entries:
+        if require_signature or require_envelope_signature:
+            errs.append("missing BIP-340 Schnorr signature (--require-signature enabled)")
+        else:
+            notes.append("bundle unsigned")
+    else:
+        from .crypto_core import verify_schnorr
+
+        envelope_msg = canonical_bundle_signing_bytes(bundle)
+        legacy_msg = c_sha.encode("utf-8")
+        for idx, e in enumerate(entries):
+            claimed_bd = str(e.get("bundle_digest") or "").strip().lower()
+            if claimed_bd and claimed_bd != b_digest:
+                errs.append(
+                    f"signatures[{idx}].bundle_digest mismatch: claimed={claimed_bd} computed={b_digest}"
+                )
+            if e.get("invalid"):
+                errs.append(f"signatures[{idx}]: {e['invalid']}")
+                continue
+            if not e["pubkey"]:
+                errs.append(f"signatures[{idx}]: missing public key (identity.taproot_xonly)")
+                continue
+            scheme = e.get("scheme") or ""
+            if scheme == BUNDLE_SIG_SCHEME_V1:
+                message = envelope_msg
+            elif scheme == "":
+                if require_envelope_signature:
+                    errs.append(
+                        f"signatures[{idx}]: legacy content-hash-only signature rejected "
+                        f"(--require-envelope-signature requires {BUNDLE_SIG_SCHEME_V1})"
+                    )
+                    continue
+                message = legacy_msg
+            else:
+                errs.append(f"signatures[{idx}]: unsupported signature scheme {scheme!r}")
+                continue
+            try:
+                ok = verify_schnorr(bytes.fromhex(e["pubkey"]), message, bytes.fromhex(e["sig"]))
+            except Exception as exc:
+                errs.append(f"signatures[{idx}]: invalid format ({exc})")
+                continue
+            if not ok:
+                errs.append(f"signatures[{idx}]: BIP-340 Schnorr signature INVALID")
+            elif scheme == BUNDLE_SIG_SCHEME_V1:
+                notes.append(
+                    f"signatures[{idx}]: BIP-340 full-envelope signature OK ({BUNDLE_SIG_SCHEME_V1}, {e['pubkey'][:16]}...)"
+                )
+            else:
+                notes.append(
+                    f"signatures[{idx}]: LEGACY content-sha256-only signature OK ({e['pubkey'][:16]}...) "
+                    "— warning: ai_claim and metadata are not covered; upgrade to veritas/bundle-sig/v1"
+                )
+
+    return errs, notes
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(
+        description="Fail-closed verifier for veritas_ai_bundle_v1 (hashes, seal_id, Schnorr, M_E)."
+    )
+    p.add_argument("bundle", help="Path to veritas_ai_bundle_v1 JSON")
+    p.add_argument("--content", help="Optional content file to re-hash", default=None)
+    p.add_argument("--require-signature", action="store_true", help="Fail if no valid Schnorr signature")
+    p.add_argument(
+        "--require-envelope-signature",
+        action="store_true",
+        help="Fail unless signed with full-envelope veritas/bundle-sig/v1 scheme",
+    )
+    p.add_argument("--require-canonical-mass", action="store_true", help="Fail if epistemic_mass is LEGACY_NONCANONICAL")
+    args = p.parse_args(argv)
+
+    try:
+        with open(args.bundle, "r", encoding="utf-8") as f:
+            bundle = json.load(f)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print("FAIL", args.bundle)
+        print(" -", f"cannot load bundle JSON: {exc}")
+        return 1
+
+    errs, notes = verify_bundle_dict(
+        bundle,
+        args.content,
+        require_signature=args.require_signature,
+        require_canonical_mass=args.require_canonical_mass,
+        require_envelope_signature=args.require_envelope_signature,
+    )
+    em_status = classify_epistemic_mass(bundle)
+    if errs:
+        print("FAIL", args.bundle)
+        print(" epistemic_mass_status:", em_status)
+        for e in errs:
+            print(" -", e)
+        return 1
+    print("OK", SCHEMA, args.bundle)
+    print(" content_sha256:", bundle.get("content_sha256"))
+    print(" seal_id:", (bundle.get("seal") or {}).get("seal_id"))
+    print(" epistemic_mass_status:", em_status)
+    em_section = bundle.get("epistemic_mass")
+    if isinstance(em_section, dict):
+        print(format_epistemic_mass_report(em_section))
+    for n in notes:
+        print(" *", n)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

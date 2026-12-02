@@ -1,0 +1,37 @@
+name: Veritas Integrity Gate
+
+on:
+  push:
+    paths:
+      - "examples/sample_dataset/**"
+      - "veritas_lite/**"
+  pull_request:
+    paths:
+      - "examples/sample_dataset/**"
+      - "veritas_lite/**"
+
+jobs:
+  integrity-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install veritas-lite
+        run: python -m pip install --upgrade pip && python -m pip install -e .
+
+      - name: Verify sample dataset directory matches frozen manifest
+        run: >
+          veritas-lite manifest examples/sample_dataset
+          --check examples/sample_dataset/manifest.json
+          --exclude examples/sample_dataset/manifest.bundle.json
+
+      - name: Run Veritas Integrity Gate against frozen manifest bundle
+        run: >
+          veritas-lite gate
+          --bundle examples/sample_dataset/manifest.bundle.json
+          --content examples/sample_dataset/manifest.json
+          --require-canonical-mass

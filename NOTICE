@@ -1,0 +1,9 @@
+Veritas Lite (veritas-lite)
+Copyright 2025-2026 Wojciech Durmaj (Veritas Project)
+
+This product includes software developed as part of the Veritas Project
+(cryptographic provenance, anti-branching commitment chains, and orthogonal
+epistemic verification).
+
+Source code is licensed under the Apache License, Version 2.0 (see LICENSE).
+Specification and research documents under docs/ are licensed under CC-BY-4.0.

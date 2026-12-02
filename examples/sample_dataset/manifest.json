@@ -1,0 +1,15 @@
+{
+  "file_count": 2,
+  "files": [
+    {
+      "path": "DATASET.md",
+      "sha256": "11919538e0986144b58bcea341fb75c617b2fbd6ae498e60748139b710bfe057"
+    },
+    {
+      "path": "eval_cases.jsonl",
+      "sha256": "dc501e2d626f17a21782c68354e0e7da99d7b46f136fa87bcb4eb97a116cabe5"
+    }
+  ],
+  "root_sha256": "8cf62125a02c8b748fd68f25a03d5cec297e4646c12f9b721e54e77cf23e96f9",
+  "schema": "veritas_manifest_v1"
+}

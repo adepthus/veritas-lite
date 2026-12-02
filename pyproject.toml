@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "veritas-lite"
+version = "1.1.0"
+description = "Headless cryptographic provenance, anti-branching agent flight recorder, and fail-closed integrity verification."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "Wojciech Durmaj"}
+]
+requires-python = ">=3.9"
+keywords = [
+    "ai-safety",
+    "provenance",
+    "audit-trail",
+    "cryptography",
+    "schnorr",
+    "opentimestamps",
+    "integrity",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security :: Cryptography",
+]
+dependencies = ["embit>=0.6.0"]
+
+[project.optional-dependencies]
+ots = ["opentimestamps>=0.4.5"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+veritas-lite = "veritas_lite.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["veritas_lite*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

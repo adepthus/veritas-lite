@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""Deterministic directory tree freezing (`veritas_manifest_v1`).
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+
+Freezes relative POSIX file paths + SHA-256 digests + canonical `root_sha256`
+(independent of JSON formatting). Proves byte integrity of a dataset/eval tree,
+never semantic truth.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from typing import Dict, Iterable, List, Optional, Tuple
+
+SCHEMA = "veritas_manifest_v1"
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+SKIP_DIR_NAMES = frozenset({
+    ".git",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+})
+
+
+def _validate_rel_path(rel: str) -> str:
+    """Reject empty paths, root escapes, and ASCII control characters (\\t, \\n, \\r, \\x00, etc.)."""
+    if not isinstance(rel, str) or not rel:
+        raise ValueError("Manifest relative path must be a non-empty string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel):
+        raise ValueError(f"Manifest relative path contains forbidden control character: {rel!r}")
+    if (
+        rel == ".."
+        or rel.startswith("../")
+        or "/../" in rel
+        or rel.endswith("/..")
+        or rel.startswith("/")
+        or os.path.isabs(rel)
+    ):
+        raise ValueError(f"Path escapes manifest root: {rel!r}")
+    return rel
+
+
+def _validate_digest_field(digest: str) -> str:
+    """Reject non-string, empty, control-character-bearing, or non-64-hex SHA-256 fields."""
+    if not isinstance(digest, str) or not digest:
+        raise ValueError("Manifest sha256 field must be a non-empty string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in digest):
+        raise ValueError(f"Manifest sha256 field contains forbidden control character: {digest!r}")
+    if not _HEX64.match(digest):
+        raise ValueError(f"Manifest sha256 field must be a 64-char hex digest: {digest!r}")
+    return digest.lower()
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _skip_file_name(name: str) -> bool:
+    return name.lower().endswith(".pyc")
+
+
+def iter_manifest_files(
+    root: str,
+    exclude_abs: Optional[str] = None,
+    exclude_paths: Optional[Iterable[str]] = None,
+) -> Iterable[str]:
+    """Yield regular files under root (no symlinks, skips junk directories and *.pyc)."""
+    root_abs = os.path.abspath(root)
+    excluded = set()
+    if exclude_abs:
+        excluded.add(os.path.abspath(exclude_abs))
+    if exclude_paths:
+        for p in exclude_paths:
+            if p:
+                excluded.add(os.path.abspath(p))
+
+    for dirpath, dirnames, filenames in os.walk(root_abs, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIR_NAMES and not os.path.islink(os.path.join(dirpath, d))
+        )
+        for name in filenames:
+            if _skip_file_name(name):
+                continue
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            if os.path.abspath(full) in excluded:
+                continue
+            yield full
+
+
+def rel_posix(root: str, path: str) -> str:
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root)).replace("\\", "/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    return _validate_rel_path(rel)
+
+
+def root_sha256(files: List[Dict[str, str]]) -> str:
+    """SHA-256 over canonical `path<TAB>sha256\\n` lines (JSON-format independent)."""
+    h = hashlib.sha256()
+    for item in files:
+        if not isinstance(item, dict) or "path" not in item or "sha256" not in item:
+            raise ValueError("Manifest file entry must be a dict with 'path' and 'sha256'")
+        rel = _validate_rel_path(item["path"])
+        digest = _validate_digest_field(item["sha256"])
+        h.update(f"{rel}\t{digest}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def build_manifest(
+    root: str,
+    exclude_abs: Optional[str] = None,
+    exclude_paths: Optional[Iterable[str]] = None,
+) -> Dict:
+    if not os.path.isdir(root):
+        raise NotADirectoryError(root)
+    rows: List[Tuple[str, str]] = []
+    for full in iter_manifest_files(root, exclude_abs=exclude_abs, exclude_paths=exclude_paths):
+        rows.append((rel_posix(root, full), _sha256_file(full)))
+    rows.sort(key=lambda r: r[0])
+    files = [{"path": p, "sha256": digest} for p, digest in rows]
+    return {
+        "schema": SCHEMA,
+        "root_sha256": root_sha256(files),
+        "file_count": len(files),
+        "files": files,
+    }
+
+
+def manifest_bytes(manifest: Dict) -> bytes:
+    text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True)
+    if not text.endswith("\n"):
+        text += "\n"
+    return text.encode("utf-8")
+
+
+def write_manifest(manifest: Dict, out_path: str) -> str:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(manifest_bytes(manifest))
+    return out_path
+
+
+def load_manifest(path: str) -> Dict:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("Manifest JSON must be an object")
+    if "root_sha256" in data and data["root_sha256"] is not None:
+        _validate_digest_field(data["root_sha256"])
+    files = data.get("files")
+    if files is not None:
+        if not isinstance(files, list):
+            raise ValueError("Manifest 'files' field must be a list")
+        for item in files:
+            if not isinstance(item, dict) or "path" not in item or "sha256" not in item:
+                raise ValueError("Manifest file entry must be a dict with 'path' and 'sha256'")
+            _validate_rel_path(item["path"])
+            _validate_digest_field(item["sha256"])
+    return data
+
+
+def compare_manifests(built: Dict, stored: Dict) -> List[str]:
+    errs: List[str] = []
+    if stored.get("schema") != SCHEMA:
+        errs.append(f"schema != {SCHEMA}")
+    if stored.get("root_sha256") != built.get("root_sha256"):
+        errs.append(
+            f"root_sha256 mismatch: tree={built.get('root_sha256')} file={stored.get('root_sha256')}"
+        )
+    got = [(x.get("path"), x.get("sha256")) for x in built.get("files") or []]
+    exp = [(x.get("path"), x.get("sha256")) for x in stored.get("files") or []]
+    if got != exp:
+        errs.append(f"file list differs (tree={len(got)} file={len(exp)})")
+    return errs
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(
+        description="Build or check veritas_manifest_v1 (relative paths + SHA-256 + root_sha256)."
+    )
+    p.add_argument("directory", help="Directory to freeze or check")
+    p.add_argument("-o", "--output", help="Write manifest.json here")
+    p.add_argument("--print-root", action="store_true", help="Print root_sha256 to stdout")
+    p.add_argument("--check", metavar="MANIFEST", help="Verify directory tree against existing manifest")
+    p.add_argument("--exclude", action="append", default=[], help="Extra file path(s) to exclude")
+    args = p.parse_args(argv)
+
+    if not args.output and not args.check:
+        p.error("Provide -o manifest.json or --check manifest.json")
+
+    excludes = list(args.exclude or [])
+    if args.output:
+        excludes.append(args.output)
+    if args.check:
+        excludes.append(args.check)
+
+    try:
+        built = build_manifest(args.directory, exclude_paths=excludes)
+    except NotADirectoryError:
+        print("FAIL", args.directory)
+        print(" - not a directory")
+        return 1
+    except (OSError, ValueError) as exc:
+        print("FAIL", args.directory)
+        print(" -", exc)
+        return 1
+
+    if args.check:
+        try:
+            stored = load_manifest(args.check)
+        except (OSError, ValueError) as exc:
+            print("FAIL", args.check)
+            print(" -", exc)
+            return 1
+        errs = compare_manifests(built, stored)
+        if errs:
+            print("FAIL", args.check)
+            for e in errs:
+                print(" -", e)
+            return 1
+        print("OK", SCHEMA, args.check)
+        print(" root_sha256:", built["root_sha256"])
+        print(" file_count:", built["file_count"])
+        return 0
+
+    try:
+        write_manifest(built, args.output)
+    except OSError as exc:
+        print("FAIL", args.output)
+        print(" -", exc)
+        return 1
+
+    print("OK", SCHEMA, args.output)
+    print(" file_count:", built["file_count"])
+    if args.print_root:
+        print(" root_sha256:", built["root_sha256"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
