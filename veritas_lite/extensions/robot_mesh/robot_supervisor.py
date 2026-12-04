@@ -23,6 +23,7 @@ import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from ..._file_lock import _sidecar_file_lock
+from ..._json_strict import strict_json_load_file, strict_json_loads
 from ...agent_gate import PreExecutionGateError, VeritasToolGate, _canonical_json_bytes
 from ...timestamp_engine import (
     MERKLE_LEAF_PREFIX,
@@ -139,7 +140,9 @@ class RobotNodeSupervisor:
         self._privkey = self.signer.raw_privkey_bytes()
         self.pubkey_hex = self.signer.pubkey_hex()
 
-        self.fleet_roster: Dict[str, Any] = json.loads(json.dumps(dict(fleet_roster)))
+        self.fleet_roster: Dict[str, Any] = strict_json_loads(
+            json.dumps(dict(fleet_roster), allow_nan=False)
+        )
         self.operator_pubkey = normalize_hex64(operator_pubkey, "operator_pubkey")
         self.on_safe_stop = on_safe_stop
         self._extra_policy_fn = extra_policy_fn
@@ -198,7 +201,7 @@ class RobotNodeSupervisor:
                         if not line:
                             continue
                         try:
-                            rec = json.loads(line)
+                            rec = strict_json_loads(line)
                             tip = TipGossip.from_dict(rec)
                         except (ValueError, json.JSONDecodeError):
                             continue
@@ -218,8 +221,8 @@ class RobotNodeSupervisor:
                         if not line:
                             continue
                         try:
-                            rec = json.loads(line)
-                        except json.JSONDecodeError:
+                            rec = strict_json_loads(line)
+                        except (ValueError, json.JSONDecodeError):
                             continue
                         if isinstance(rec, dict) and "voter_pubkey" in rec and "sig" in rec:
                             try:
@@ -296,8 +299,7 @@ class RobotNodeSupervisor:
                 _halt("BOOT_MANIFEST_ERROR", str(exc), str(software_dir))
 
             try:
-                with open(boot_bundle_path, "r", encoding="utf-8") as f:
-                    boot_bundle = json.load(f)
+                boot_bundle = strict_json_load_file(boot_bundle_path)
             except Exception as exc:
                 _halt("BOOT_BUNDLE_READ_ERROR", str(exc), str(boot_bundle_path))
 

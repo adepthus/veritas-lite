@@ -16,6 +16,7 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ._json_strict import strict_json_load_file
 from .veritas_engine import (
     EPOCH_FLAG_DUAL_COMBINER,
     EPOCH_FLAG_SHA256_MERKLE,
@@ -459,8 +460,7 @@ def build_epoch_batch(
         from .veritas_ai_verify import verify_bundle_dict
 
         for bp in bundle_paths:
-            with open(bp, "r", encoding="utf-8") as handle:
-                bundle_doc = json.load(handle)
+            bundle_doc = strict_json_load_file(bp)
             b_errs, _ = verify_bundle_dict(
                 bundle_doc,
                 require_signature=bool(require_signatures),

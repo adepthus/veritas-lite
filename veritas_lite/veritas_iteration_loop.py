@@ -27,6 +27,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ._file_lock import _sidecar_file_lock
+from ._json_strict import strict_json_loads
 
 GENESIS_PARENT_HASH = "0" * 64
 KDF_NOTE = "not-a-stream-key"
@@ -440,8 +441,8 @@ def _parse_jsonl_bytes(raw: bytes) -> List[IterationStep]:
         if not stripped:
             continue
         try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            obj = strict_json_loads(stripped)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise IterationLoopError(f"Corrupt JSON on line {lineno}: {exc}") from exc
         steps.append(IterationStep.from_record(obj))
     return steps

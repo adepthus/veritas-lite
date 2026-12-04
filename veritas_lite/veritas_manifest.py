@@ -17,6 +17,8 @@ import re
 import sys
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from ._json_strict import strict_json_load_file
+
 SCHEMA = "veritas_manifest_v1"
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -160,24 +162,8 @@ def write_manifest(manifest: Dict, out_path: str) -> str:
     return out_path
 
 
-def _strict_json_loads(raw: str) -> Any:
-    def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"Duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
-
-    def _reject_const(token: str) -> Any:
-        raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
-
-    return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
-
-
 def load_manifest(path: str) -> Dict:
-    with open(path, "r", encoding="utf-8") as f:
-        data = _strict_json_loads(f.read())
+    data = strict_json_load_file(path)
     if not isinstance(data, dict):
         raise ValueError("Manifest JSON must be an object")
     if "root_sha256" in data and data["root_sha256"] is not None:

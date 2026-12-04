@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ._json_strict import strict_json_load_file
 from .veritas_engine import UNVERIFIED_CONTENT_NOTICE
 
 
@@ -192,7 +193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"FAIL receipt: bundle not found: {bpath}", file=sys.stderr)
         return 2
     try:
-        bundle = json.loads(bpath.read_text(encoding="utf-8"))
+        bundle = strict_json_load_file(bpath)
     except Exception as exc:
         print(f"FAIL receipt: cannot parse JSON: {exc}", file=sys.stderr)
         return 2

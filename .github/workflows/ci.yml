@@ -36,6 +36,7 @@ jobs:
           tests/test_redteam_round2.py
           tests/test_redteam_crypto_and_epoch.py
           tests/test_redteam_v1_1_2.py
+          tests/test_redteam_v1_1_3.py
           tests/test_adversarial_v1_1.py
           tests/test_check_vectors.py
 

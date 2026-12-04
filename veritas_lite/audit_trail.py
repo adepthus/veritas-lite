@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ._file_lock import _sidecar_file_lock
+from ._json_strict import strict_json_loads
 
 GENESIS_PREV_HASH = "0" * 64
 AUDIT_SIG_SCHEME_V1 = "veritas/audit-entry/v1"
@@ -189,8 +190,8 @@ class VeritasAuditTrail:
             if not stripped:
                 continue
             try:
-                record = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                record = strict_json_loads(stripped)
+            except (json.JSONDecodeError, ValueError) as exc:
                 raise AuditTrailError(f"Line {lineno}: corrupt JSON ({exc})") from exc
             if not isinstance(record, dict):
                 raise AuditTrailError(f"Line {lineno}: audit trail record must be a JSON object")
@@ -385,8 +386,8 @@ class VeritasAuditTrail:
             if not line:
                 continue
             try:
-                entry = json.loads(line)
-            except json.JSONDecodeError as exc:
+                entry = strict_json_loads(line)
+            except (json.JSONDecodeError, ValueError) as exc:
                 return AuditIntegrityResult(False, verified, f"Line {lineno}: corrupt JSON ({exc})", entries_status)
             if not isinstance(entry, dict):
                 return AuditIntegrityResult(False, verified, f"Line {lineno}: entry is not an object", entries_status)

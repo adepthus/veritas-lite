@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Unified headless CLI for `veritas-lite` v1.1.2.
+"""Unified headless CLI for `veritas-lite` v1.1.3.
 
 License: Apache-2.0 (see LICENSE and NOTICE).
 
@@ -26,6 +26,7 @@ import secrets
 import sys
 
 from . import __version__
+from ._json_strict import strict_json_load_file
 from .crypto_core import (
     derive_veritas_signing_key,
     generate_signing_keypair,
@@ -238,11 +239,14 @@ def _cmd_keygen(args) -> int:
     if args.out:
         out_abs = os.path.abspath(args.out)
         parent = os.path.dirname(out_abs)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = os.path.join(parent or ".", f".{os.path.basename(out_abs)}.{secrets.token_hex(8)}.tmp")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        tmp_path: Optional[str] = None
         try:
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = os.path.join(
+                parent or ".", f".{os.path.basename(out_abs)}.{secrets.token_hex(8)}.tmp"
+            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             fd = os.open(tmp_path, flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(key_doc, handle, ensure_ascii=False, indent=2)
@@ -254,12 +258,22 @@ def _cmd_keygen(args) -> int:
             except OSError:
                 pass
             os.replace(tmp_path, out_abs)
+        except OSError as exc:
+            if tmp_path:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+            print(f"FAIL keygen: {exc}", file=sys.stderr)
+            return 1
         except Exception:
-            try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except OSError:
-                pass
+            if tmp_path:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
             raise
         public_view = {k: v for k, v in key_doc.items() if k != "privkey_hex"}
         public_view["out"] = args.out
@@ -317,8 +331,7 @@ def _cmd_batch(args) -> int:
 
 def _cmd_verify_batch(args) -> int:
     try:
-        with open(args.batch_json, "r", encoding="utf-8") as handle:
-            batch_doc = json.load(handle)
+        batch_doc = strict_json_load_file(args.batch_json)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"FAIL verify-batch: cannot load batch JSON: {exc}", file=sys.stderr)
         return 1

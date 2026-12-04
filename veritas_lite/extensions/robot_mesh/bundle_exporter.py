@@ -26,6 +26,7 @@ import os
 import shutil
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Union
 
+from ..._json_strict import strict_json_load_file
 from ...agent_gate import PreExecutionGateError
 from ...audit_trail import VeritasAuditTrail
 from ...crypto_core import xonly_pubkey_from_privkey
@@ -360,8 +361,7 @@ def anchor_fleet_epoch_merkle(
 
     digests: List[str] = []
     for path in bundle_paths:
-        with open(path, "r", encoding="utf-8") as f:
-            bundle = json.load(f)
+        bundle = strict_json_load_file(path)
         errs, _notes = verify_bundle_dict(
             bundle,
             require_signature=True,

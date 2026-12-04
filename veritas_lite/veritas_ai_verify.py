@@ -34,6 +34,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from ._json_strict import strict_json_load_file
 from .veritas_ai_bundle import (
     BUNDLE_SIG_SCHEME_V1,
     SCHEMA,
@@ -526,7 +527,12 @@ def verify_bundle_dict(
     if l1.get("op_return_hex"):
         errs.extend(validate_op_return_hex(str(l1["op_return_hex"])))
 
-    b_digest = compute_bundle_digest(bundle)
+    b_digest: Optional[str]
+    try:
+        b_digest = compute_bundle_digest(bundle)
+    except (ValueError, TypeError) as exc:
+        errs.append(f"invalid non-canonical bundle fields (cannot compute bundle_digest): {exc}")
+        b_digest = None
     entries = _signature_entries(bundle)
     claimant_pks, pk_mismatch_errs = _collect_claimant_pubkeys(bundle, entries)
     errs.extend(pk_mismatch_errs)
@@ -546,7 +552,7 @@ def verify_bundle_dict(
     sigs_raw = bundle.get("signatures")
     if isinstance(sigs_raw, dict) and not entries and sigs_raw.get("bundle_digest"):
         claimed_bd = str(sigs_raw.get("bundle_digest") or "").strip().lower()
-        if claimed_bd != b_digest:
+        if b_digest is not None and claimed_bd != b_digest:
             errs.append(f"signatures.bundle_digest mismatch: claimed={claimed_bd} computed={b_digest}")
 
     for key in _top_level_scalar_mass_keys(bundle):
@@ -567,11 +573,15 @@ def verify_bundle_dict(
     else:
         from .crypto_core import verify_schnorr
 
-        envelope_msg = canonical_bundle_signing_bytes(bundle)
+        envelope_msg: Optional[bytes]
+        try:
+            envelope_msg = canonical_bundle_signing_bytes(bundle)
+        except (ValueError, TypeError):
+            envelope_msg = None
         legacy_msg = c_sha.encode("utf-8")
         for idx, e in enumerate(entries):
             claimed_bd = str(e.get("bundle_digest") or "").strip().lower()
-            if claimed_bd and claimed_bd != b_digest:
+            if claimed_bd and b_digest is not None and claimed_bd != b_digest:
                 errs.append(
                     f"signatures[{idx}].bundle_digest mismatch: claimed={claimed_bd} computed={b_digest}"
                 )
@@ -583,6 +593,9 @@ def verify_bundle_dict(
                 continue
             scheme = e.get("scheme") or ""
             if scheme == BUNDLE_SIG_SCHEME_V1:
+                if envelope_msg is None:
+                    errs.append(f"signatures[{idx}]: cannot serialize canonical envelope for signature verification")
+                    continue
                 message = envelope_msg
             elif scheme == "":
                 if require_envelope_signature:
@@ -615,21 +628,6 @@ def verify_bundle_dict(
     return errs, notes
 
 
-def _strict_json_loads(raw: str) -> Any:
-    def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
-
-    def _reject_const(token: str) -> Any:
-        raise ValueError(f"non-standard JSON constant forbidden: {token!r}")
-
-    return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
-
-
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="Fail-closed verifier for veritas_ai_bundle_v1 (hashes, seal_id, Schnorr, M_E)."
@@ -646,8 +644,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
 
     try:
-        with open(args.bundle, "r", encoding="utf-8") as f:
-            bundle = _strict_json_loads(f.read())
+        bundle = strict_json_load_file(args.bundle)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print("FAIL", args.bundle)
         print(" -", f"cannot load bundle JSON: {exc}")

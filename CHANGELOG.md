@@ -2,6 +2,15 @@
 
 All notable engineering changes to `veritas-lite` are documented in this file.
 
+## [1.1.3] - 2026-12-04
+
+Consolidation and fail-closed edge-case hardening patch (`veritas-lite>=1.1.0,<2.0.0` public API contract unchanged).
+
+### Security & Consistency Hardening
+- **Unified Strict JSON Loader (`veritas_lite/_json_strict.py`):** Extracted one internal `strict_json_loads` / `strict_json_load_file` helper (rejecting `NaN`/`Infinity` constants and duplicate JSON object keys) and applied it across all entry points: `veritas_ai_verify.py`, `veritas_check.py`, `veritas_manifest.py`, `veritas_ai_receipt.py`, `cli.py` (`_cmd_verify_batch`), `timestamp_engine.py` (`build_epoch_batch`), `veritas_iteration_loop.py` (`_parse_jsonl_bytes`), `audit_trail.py` (`_last_from_bytes` & `verify_audit_chain`), and `extensions/robot_mesh` (`robot_supervisor.py` & `bundle_exporter.py`).
+- **In-Memory Non-Finite Dict Guard:** Wrapped `compute_bundle_digest` and `canonical_bundle_signing_bytes` calls inside `veritas_ai_verify.verify_bundle_dict` and `veritas_check.check_document` (`_mass` & `_signature`) in fail-closed `try/except (ValueError, TypeError)` handlers so programmatic callers passing in-memory `float("nan")` / `float("inf")` inside `seal` or `identity` receive structured errors / `(False, "SCHEMA")` instead of uncaught `ValueError`.
+- **CLI `keygen --out` `OSError` Handling:** Caught `OSError` across directory creation and atomic temp-file write/replace in `cli._cmd_keygen`, cleaning up any temporary file and exiting cleanly with `FAIL keygen: ...` (`exit 1`) without a raw traceback.
+
 ## [1.1.2] - 2026-12-04
 
 Deep-audit fail-closed security hardening patch. Package version `1.1.2` preserves the frozen `veritas-lite>=1.1.0,<2.0.0` public API contract.

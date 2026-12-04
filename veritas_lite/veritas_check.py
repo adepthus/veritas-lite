@@ -21,6 +21,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
+from ._json_strict import strict_json_load_file
 from .crypto_core import verify_schnorr
 from .veritas_ai_bundle import (
     BUNDLE_SIG_SCHEME_V1,
@@ -209,7 +210,10 @@ def _mass(doc: Doc) -> Reason:
     ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else None
     claimant_pks, _ = _collect_claimant_pubkeys(doc)
     c_sha = _hex64(doc.get("content_sha256"))
-    b_digest = compute_bundle_digest(doc)
+    try:
+        b_digest = compute_bundle_digest(doc)
+    except (ValueError, TypeError):
+        return "SCHEMA"
     errs, _notes = validate_epistemic_mass_section(
         em,
         identity=ident,
@@ -319,7 +323,11 @@ def _signature(doc: Doc, content_sha256: str) -> Reason:
         return "SIGNATURE"
     sig_hex = sigs.get("schnorr_hex")
     if sigs.get("bundle_digest"):
-        if str(sigs.get("bundle_digest") or "").strip().lower() != compute_bundle_digest(doc):
+        try:
+            computed_bd = compute_bundle_digest(doc)
+        except (ValueError, TypeError):
+            return "SCHEMA"
+        if str(sigs.get("bundle_digest") or "").strip().lower() != computed_bd:
             return "SIGNATURE"
     if not isinstance(sig_hex, str) or not _HEX128.match(sig_hex):
         return "SIGNATURE"
@@ -328,7 +336,10 @@ def _signature(doc: Doc, content_sha256: str) -> Reason:
         return "SIGNATURE"
     scheme = str(sigs.get("scheme") or "").strip()
     if scheme == BUNDLE_SIG_SCHEME_V1:
-        msg = canonical_bundle_signing_bytes(doc)
+        try:
+            msg = canonical_bundle_signing_bytes(doc)
+        except (ValueError, TypeError):
+            return "SCHEMA"
     elif scheme == "":
         msg = content_sha256.encode("utf-8")
     else:
@@ -374,27 +385,11 @@ def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
     return True, None
 
 
-def _strict_json_loads(raw: str) -> Any:
-    def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
-
-    def _reject_const(token: str) -> Any:
-        raise ValueError(f"non-standard JSON constant forbidden: {token!r}")
-
-    return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
-
-
 def check_file(path: str) -> Tuple[bool, Optional[str]]:
     if not os.path.isfile(path):
         return False, "USAGE"
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            doc = _strict_json_loads(f.read())
+        doc = strict_json_load_file(path)
     except Exception:
         return False, "SCHEMA"
     return check_document(doc)

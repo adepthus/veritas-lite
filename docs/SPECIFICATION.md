@@ -1,7 +1,7 @@
 # Veritas Lite Specification v1.1 (`CC-BY-4.0`)
 
 **License:** Creative Commons Attribution 4.0 International (`CC-BY-4.0`)  
-**Implementation:** `veritas-lite` v1.1.2 (Apache-2.0)
+**Implementation:** `veritas-lite` v1.1.3 (Apache-2.0)
 
 ---
 
