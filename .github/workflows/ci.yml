@@ -3,6 +3,7 @@ name: Veritas Lite CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -21,11 +22,27 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install veritas-lite with dev dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
 
-      - name: Run full pytest suite (including AST purity guards)
+      - name: Install veritas-lite with dev dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Run key architectural, contract, red-team, and vector suites
+        run: >
+          python -m pytest -v
+          tests/test_purity_guards.py
+          tests/test_public_api_contract.py
+          tests/test_redteam_round2.py
+          tests/test_redteam_crypto_and_epoch.py
+          tests/test_adversarial_v1_1.py
+          tests/test_check_vectors.py
+
+      - name: Run full pytest suite
         run: python -m pytest -v
 
       - name: Run 30-second end-to-end proof demo
         run: python examples/demo_30s.py
+
+      - name: Verify release hygiene and deterministic SHA256SUMS
+        run: python scripts/verify_release.py --output "${{ runner.temp }}/SHA256SUMS"

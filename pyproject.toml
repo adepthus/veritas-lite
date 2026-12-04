@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veritas-lite"
-version = "1.1.0"
+version = "1.1.1"
 description = "Headless cryptographic provenance, anti-branching agent flight recorder, and fail-closed integrity verification."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -33,7 +33,10 @@ dependencies = ["embit>=0.6.0"]
 
 [project.optional-dependencies]
 ots = ["opentimestamps>=0.4.5"]
+# robot_mesh uses only stdlib + core TCB today; extra reserved for optional hardware-signer/transport adapters.
+robot = []
 dev = ["pytest>=7.0"]
+all = ["opentimestamps>=0.4.5"]
 
 [project.scripts]
 veritas-lite = "veritas_lite.cli:main"

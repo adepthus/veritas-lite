@@ -10,11 +10,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import os
-from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
+import re
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .veritas_engine import (
+    EPOCH_FLAG_DUAL_COMBINER,
+    EPOCH_FLAG_SHA256_MERKLE,
+    EPOCH_OPRETURN_MAGIC,
+    EPOCH_OPRETURN_PAYLOAD_LEN,
+    build_epoch_op_return_payload,
+    build_epoch_op_return_script,
+    parse_epoch_op_return_hex,
+)
 
 MERKLE_LEAF_PREFIX = b"\x00"
 MERKLE_NODE_PREFIX = b"\x01"
+EPOCH_BATCH_SCHEMA = "veritas_epoch_batch_v1"
+EPOCH_MERKLE_SPEC = "rfc6962-sha256-0x00-0x01"
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 # ASN.1 DER OID value octets (excluding 0x06 tag and length)
 _OID_SHA256 = bytes([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01])
@@ -326,6 +342,268 @@ def merkle_sha256(leaf: bytes, steps: Sequence[Tuple[str, bytes]]) -> bytes:
         else:
             raise ValueError("merkle side must be 'left' or 'right'")
     return node
+
+
+def _merkle_hash_leaf(leaf: bytes) -> bytes:
+    if not isinstance(leaf, (bytes, bytearray)):
+        raise TypeError("leaf must be bytes")
+    return hashlib.sha256(MERKLE_LEAF_PREFIX + bytes(leaf)).digest()
+
+
+def _merkle_hash_node(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(MERKLE_NODE_PREFIX + left + right).digest()
+
+
+def compute_merkle_root(leaves: Sequence[bytes]) -> bytes:
+    """Compute an RFC 6962 domain-separated SHA-256 Merkle root (``0x00`` leaf / ``0x01`` node).
+
+    Promotes any unpaired odd node upward without duplication (no CVE-2012-2459 malleability).
+    """
+    if not leaves:
+        raise ValueError("Cannot compute Merkle root over empty leaf sequence")
+    level: List[bytes] = [_merkle_hash_leaf(leaf) for leaf in leaves]
+    while len(level) > 1:
+        next_level: List[bytes] = []
+        idx = 0
+        while idx < len(level):
+            if idx + 1 < len(level):
+                next_level.append(_merkle_hash_node(level[idx], level[idx + 1]))
+            else:
+                next_level.append(level[idx])
+            idx += 2
+        level = next_level
+    return level[0]
+
+
+def merkle_inclusion_proof(leaves: Sequence[bytes], index: int) -> List[Tuple[str, bytes]]:
+    """Build an inclusion proof for ``leaves[index]`` verifiable via ``merkle_sha256(leaf, steps)``."""
+    if not leaves:
+        raise ValueError("Cannot build Merkle proof over empty leaf sequence")
+    if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < len(leaves)):
+        raise IndexError(f"Leaf index {index!r} out of range [0, {len(leaves)})")
+
+    level: List[bytes] = [_merkle_hash_leaf(leaf) for leaf in leaves]
+    pos = index
+    steps: List[Tuple[str, bytes]] = []
+    while len(level) > 1:
+        next_level: List[bytes] = []
+        idx = 0
+        while idx < len(level):
+            if idx + 1 < len(level):
+                left = level[idx]
+                right = level[idx + 1]
+                if pos == idx:
+                    steps.append(("right", right))
+                    pos = len(next_level)
+                elif pos == idx + 1:
+                    steps.append(("left", left))
+                    pos = len(next_level)
+                next_level.append(_merkle_hash_node(left, right))
+            else:
+                if pos == idx:
+                    pos = len(next_level)
+                next_level.append(level[idx])
+            idx += 2
+        level = next_level
+    return steps
+
+
+def _normalize_hex64(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a 64-char hex string")
+    s = value.strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    if not _HEX64_RE.match(s):
+        raise ValueError(f"{label} must be a 64-char hex string")
+    return s
+
+
+def build_epoch_batch(
+    *,
+    chain_path: Optional[str] = None,
+    bundle_paths: Sequence[str] = (),
+    leaf_digests: Sequence[str] = (),
+    epoch_label: str = "",
+) -> Dict[str, Any]:
+    """Batch flight-recorder chain steps, signed bundles, and/or raw SHA-256 digests into one Merkle epoch.
+
+    If ``chain_path`` is supplied, verifies the entire flight-recorder chain fail-closed via
+    ``verify_chain_jsonl`` before extracting step ``rolling_hash`` leaves.
+    If ``bundle_paths`` are supplied, verifies each bundle fail-closed via ``verify_bundle_dict``
+    and includes its canonical Layer-1 ``compute_bundle_digest``.
+    """
+    entries: List[Tuple[str, str]] = []
+
+    if chain_path:
+        from .veritas_iteration_loop import load_chain_jsonl, verify_chain_jsonl
+
+        ok, _count, msg = verify_chain_jsonl(chain_path)
+        if not ok:
+            raise ValueError(f"Flight-recorder chain verification failed: {msg}")
+        steps = load_chain_jsonl(chain_path)
+        chain_name = os.path.basename(chain_path)
+        for step in steps:
+            entries.append((f"chain:{chain_name}#step-{step.index}", _normalize_hex64(step.rolling_hash, "rolling_hash")))
+
+    if bundle_paths:
+        from .veritas_ai_bundle import compute_bundle_digest
+        from .veritas_ai_verify import verify_bundle_dict
+
+        for bp in bundle_paths:
+            with open(bp, "r", encoding="utf-8") as handle:
+                bundle_doc = json.load(handle)
+            b_errs, _ = verify_bundle_dict(bundle_doc)
+            if b_errs:
+                raise ValueError(f"Bundle verification failed ({bp}): {'; '.join(b_errs)}")
+            b_digest = compute_bundle_digest(bundle_doc)
+            entries.append((f"bundle:{os.path.basename(bp)}", _normalize_hex64(b_digest, "bundle_digest")))
+
+    for idx, raw_digest in enumerate(leaf_digests or ()):
+        entries.append((f"digest:{idx}", _normalize_hex64(raw_digest, f"leaf_digests[{idx}]")))
+
+    if not entries:
+        raise ValueError("Cannot build epoch batch with zero leaves (provide --chain, --bundle, or --digest)")
+
+    leaf_bytes_list = [bytes.fromhex(h) for _, h in entries]
+    root_bytes = compute_merkle_root(leaf_bytes_list)
+    root_hex = root_bytes.hex()
+    opr_hex = build_epoch_op_return_script(root_bytes, dual_combiner=False).hex()
+
+    leaves_out: List[Dict[str, Any]] = []
+    for idx, (source_id, leaf_hex) in enumerate(entries):
+        proof_steps = merkle_inclusion_proof(leaf_bytes_list, idx)
+        leaves_out.append({
+            "index": idx,
+            "source": source_id,
+            "leaf_sha256": leaf_hex,
+            "proof": [
+                {"side": side, "sibling_sha256": sib.hex()}
+                for side, sib in proof_steps
+            ],
+        })
+
+    return {
+        "schema": EPOCH_BATCH_SCHEMA,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "epoch_label": str(epoch_label or ""),
+        "merkle_spec": EPOCH_MERKLE_SPEC,
+        "leaf_count": len(leaves_out),
+        "merkle_root_sha256": root_hex,
+        "ots_target_digest_sha256": root_hex,
+        "sovereign_op_return_hex": opr_hex,
+        "leaves": leaves_out,
+    }
+
+
+def verify_epoch_batch(
+    batch_doc: Any,
+    *,
+    expected_leaf_sha256: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Fail-closed verification of a ``veritas_epoch_batch_v1`` document."""
+    errs: List[str] = []
+    if not isinstance(batch_doc, dict):
+        return False, ["epoch batch is not a JSON object"]
+    if batch_doc.get("schema") != EPOCH_BATCH_SCHEMA:
+        errs.append(f"schema != {EPOCH_BATCH_SCHEMA!r}")
+
+    raw_root = batch_doc.get("merkle_root_sha256")
+    if not isinstance(raw_root, str) or not _HEX64_RE.match(raw_root.strip()):
+        errs.append("merkle_root_sha256 is missing or not a valid 64-hex digest")
+        return False, errs
+    root_hex = raw_root.strip().lower()
+    root_bytes = bytes.fromhex(root_hex)
+
+    ots_target = batch_doc.get("ots_target_digest_sha256")
+    if not isinstance(ots_target, str) or not _HEX64_RE.match(ots_target.strip()):
+        errs.append("ots_target_digest_sha256 is missing or not a valid 64-hex digest")
+    elif ots_target.strip().lower() != root_hex:
+        errs.append("ots_target_digest_sha256 != merkle_root_sha256")
+
+    opr_hex = batch_doc.get("sovereign_op_return_hex")
+    if not isinstance(opr_hex, str) or not opr_hex.strip():
+        errs.append("sovereign_op_return_hex is missing")
+    else:
+        try:
+            parsed_opr = parse_epoch_op_return_hex(opr_hex)
+            if parsed_opr["merkle_root_sha256"] != root_hex:
+                errs.append("sovereign_op_return_hex root != merkle_root_sha256")
+        except ValueError as exc:
+            errs.append(f"sovereign_op_return_hex invalid: {exc}")
+
+    leaves = batch_doc.get("leaves")
+    if not isinstance(leaves, list) or not leaves:
+        errs.append("leaves must be a non-empty list")
+        return False, errs
+
+    leaf_count = batch_doc.get("leaf_count")
+    if isinstance(leaf_count, bool) or not isinstance(leaf_count, int) or leaf_count != len(leaves):
+        errs.append(f"leaf_count ({leaf_count!r}) does not match len(leaves) ({len(leaves)})")
+
+    leaf_bytes_all: List[bytes] = []
+    seen_leaves: set[str] = set()
+    for idx, item in enumerate(leaves):
+        if not isinstance(item, dict):
+            errs.append(f"leaves[{idx}] is not a JSON object")
+            continue
+        item_idx = item.get("index")
+        if isinstance(item_idx, bool) or not isinstance(item_idx, int) or item_idx != idx:
+            errs.append(f"leaves[{idx}].index ({item_idx!r}) != {idx}")
+
+        raw_leaf = item.get("leaf_sha256")
+        if not isinstance(raw_leaf, str) or not _HEX64_RE.match(raw_leaf.strip()):
+            errs.append(f"leaves[{idx}].leaf_sha256 is not a valid 64-hex digest")
+            continue
+        leaf_hex = raw_leaf.strip().lower()
+        leaf_bytes = bytes.fromhex(leaf_hex)
+        leaf_bytes_all.append(leaf_bytes)
+        seen_leaves.add(leaf_hex)
+
+        raw_proof = item.get("proof")
+        if not isinstance(raw_proof, list):
+            errs.append(f"leaves[{idx}].proof must be a list")
+            continue
+
+        steps: List[Tuple[str, bytes]] = []
+        proof_valid_shape = True
+        for s_idx, step_obj in enumerate(raw_proof):
+            if not isinstance(step_obj, dict):
+                errs.append(f"leaves[{idx}].proof[{s_idx}] is not a JSON object")
+                proof_valid_shape = False
+                break
+            side = step_obj.get("side")
+            sib_hex = step_obj.get("sibling_sha256")
+            if side not in ("left", "right") or not isinstance(sib_hex, str) or not _HEX64_RE.match(sib_hex.strip()):
+                errs.append(f"leaves[{idx}].proof[{s_idx}] has invalid side or sibling_sha256")
+                proof_valid_shape = False
+                break
+            steps.append((side, bytes.fromhex(sib_hex.strip())))
+
+        if proof_valid_shape:
+            computed = merkle_sha256(leaf_bytes, steps)
+            if computed != root_bytes:
+                errs.append(
+                    f"leaves[{idx}] Merkle proof failed: folded={computed.hex()[:16]}... != root={root_hex[:16]}..."
+                )
+
+    if len(leaf_bytes_all) == len(leaves) and leaf_bytes_all:
+        recomputed_root = compute_merkle_root(leaf_bytes_all)
+        if recomputed_root != root_bytes:
+            errs.append(
+                f"full-tree root mismatch: recomputed={recomputed_root.hex()[:16]}... != claimed={root_hex[:16]}..."
+            )
+
+    if expected_leaf_sha256 is not None:
+        try:
+            exp_hex = _normalize_hex64(expected_leaf_sha256, "expected_leaf_sha256")
+        except ValueError as exc:
+            errs.append(str(exc))
+        else:
+            if exp_hex not in seen_leaves:
+                errs.append(f"expected_leaf_sha256 {exp_hex} not found in epoch batch")
+
+    return (len(errs) == 0), errs
 
 
 @dataclass(frozen=True)

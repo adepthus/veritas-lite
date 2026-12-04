@@ -1,7 +1,7 @@
 # Veritas Lite Specification v1.1 (`CC-BY-4.0`)
 
 **License:** Creative Commons Attribution 4.0 International (`CC-BY-4.0`)  
-**Implementation:** `veritas-lite` v1.1.0 (Apache-2.0)
+**Implementation:** `veritas-lite` v1.1.1 (Apache-2.0)
 
 ---
 
@@ -63,12 +63,34 @@ An append-only causal chain of agent steps (`IterationStep`) persisted as file-l
 
 ---
 
-## 4. Canonical Bitcoin Mainnet `OP_RETURN` & Timestamp Primitives
+## 4. Canonical Bitcoin Mainnet `OP_RETURN`, Epoch Batching, & Key Domain Separation
 
-- **OP_RETURN:**
+- **Hot Path vs. 3-Tier Asynchronous Anchoring:**
+  - **Hot Path (`< 1–15 ms`):** Local `fsync` persistence in `veritas_flight_recorder_v1` / `VeritasToolGate` never blocks on network or blockchain confirmation.
+  - **Tier 1 (Default, Zero-Spam):** `build_epoch_batch` (`veritas_epoch_batch_v1`) folds verified flight-recorder steps, bundles (`compute_bundle_digest`), and/or raw SHA-256 digests into one RFC 6962 Merkle root (`ots_target_digest_sha256`) for OpenTimestamps batching.
+  - **Tier 2 (Optional Sovereign Epoch `VRT1` `OP_RETURN`):** `build_epoch_op_return_payload` / `build_epoch_op_return_script` encode `b"VRT1" || flag || 32B_root` (`37 B` payload, `39 B` script `6a2556525431...`, well inside `<= 80 B / 83 B` standardness). Flag `0x01` denotes a standard SHA-256 Merkle root; flag `0x02` denotes a `32 B` dual-hash combiner root (`SHA256(b"veritas/dual-hash/v1\x00" || sha256_32b || blake2b_32b)` in `extensions/dual_rail.py`).
+  - **Tier 3 (Optional Compliance Bridge — RFC 3161):** `extract_rfc3161_sha256` uses a strict fail-closed ASN.1 DER TLV parser (rejecting raw OID substring decoys and trailing bytes). RFC 3161 TSA integration is an **external X.509/PKI compliance bridge** for enterprise/eIDAS workflows and is NOT part of the zero-CA core TCB.
+- **OP_RETURN Standardness:**
   - Payload length $0 \le L \le 75$: `0x6a || L || payload`
   - Payload length $76 \le L \le 80$: `0x6a || 0x4c || L || payload`
   - Payload length $L > 80$: hard error (`ValueError`); silent truncation is forbidden.
-- **Domain-Separated Merkle (`merkle_sha256`, RFC 6962):** Leaves are hashed with `0x00` prefix (`SHA256(0x00 || leaf)`) and internal nodes with `0x01` prefix (`SHA256(0x01 || left || right)`) to prevent leaf-vs-internal second-preimage confusion.
-- **Offline RFC 3161 & OTS (`timestamp_engine.py`):** `extract_rfc3161_sha256` uses a strict fail-closed ASN.1 DER TLV parser (rejecting raw OID substring decoys and trailing bytes); `verify_ots_file` verifies each `BitcoinBlockHeaderAttestation` independently against its own height-bound block header (`block_headers` / `block_header_fn`), failing closed on multi-height proofs when only a single header is supplied.
-- **BIP-86 Taproot Key Derivation (`crypto_core.py`):** `derive_bip86_receive` exposes both the untweaked internal x-only key `internal_xonly` ($P$, aliased as `xonly`) and the BIP-341 tweaked output key `output_xonly` ($Q$) matching the `bc1p` witness program.
+- **Domain-Separated Merkle (`merkle_sha256`, `compute_merkle_root`, `merkle_inclusion_proof`, RFC 6962):** Leaves are hashed with `0x00` prefix (`SHA256(0x00 || leaf)`) and internal nodes with `0x01` prefix (`SHA256(0x01 || left || right)`); unpaired odd nodes are promoted upward without duplication to prevent leaf-vs-internal second-preimage and CVE-2012-2459 malleability attacks.
+- **Offline OTS (`timestamp_engine.py`):** `verify_ots_file` verifies each `BitcoinBlockHeaderAttestation` independently against its own height-bound block header (`block_headers` / `block_header_fn`), failing closed on multi-height proofs when only a single header is supplied.
+- **Key Domain Separation (`m/8374'` vs `m/86'`) & Identity Alias Guard:**
+  - AI logs, manifests, and bundles MUST sign with raw untweaked BIP-340 x-only keys ($P$, `key_type = "bip340-untweaked-xonly"`) via `generate_signing_keypair()` or `derive_veritas_signing_key()` at `m/8374'/0'/<account>'/<role>/<index>` (`role` $\in \{0, 1, 2\}$).
+  - `resolve_identity_pubkey` accepts canonical `pubkey_xonly` and legacy `taproot_xonly`, failing closed if both are non-empty and disagree (`pubkey_xonly != taproot_xonly`) or if `key_type` is non-empty and not `"bip340-untweaked-xonly"`.
+  - `derive_bip86_receive` (`m/86'/0'/0'/0/0`) exposes untweaked `internal_xonly` ($P$) and BIP-341 tweaked `output_xonly` ($Q$) for `bc1p` witness programs and is strictly reserved for on-chain Taproot Fidelity Bond UTXOs — never for AI log or manifest signing.
+- **BLAKE2b-256 Local Defense-in-Depth:** `content_blake2b` and `blake2b_` Seal IDs provide stdlib secondary hashing alongside SHA-256, and can be bound into L1 via the `32 B` dual-hash combiner above.
+
+## 2. Threat model and security boundaries
+
+| Boundary | What this process enforces | What it does not enforce |
+|---|---|---|
+| Local anti-branching chain plus `_file_lock.py` | The next append refuses a tampered, reordered, or signature-stripped prefix. The sidecar lock keeps a Windows reader from taking the data file's write lock. | A holder of the signing key can append a new, valid step. Deleting the JSONL deletes the history. |
+| Full-envelope signature (`veritas/bundle-sig/v1`) | Changing `ai_claim`, `created_at`, `content_name`, `identity`, or `seal` after the signature fails closed. | The signature does not say the claim is true. A fresh bundle starts at `UNVERIFIED`. |
+| External anchor (OpenTimestamps, Bitcoin header, RFC 3161, independent BIP-340 witness) | A later verifier can bind the digest to a time or to a key that is not the author's. | The local process does not fetch headers or talk to a TSA unless the caller supplies the bytes. |
+| Key compromise or lost disk | Verification fails closed when the bytes or the signatures do not match. | There is no recovery ceremony inside this package. A leaked `privkey` is a new valid signer until the operator stops trusting that key. |
+| `extensions/robot_mesh` | Arming, tool-call precommit, peer witness, and equivocation quarantine for a fleet that imports the extension explicitly. | Not loaded by `import veritas_lite`. Not a hardware stop. `on_safe_stop` is a callback. |
+
+`dM_verifiability / dM_irreversibility = 0` remains the mass rule: confirmations and bonds do not promote `UNVERIFIED`.
+

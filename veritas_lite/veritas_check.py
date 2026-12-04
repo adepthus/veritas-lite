@@ -28,6 +28,7 @@ from .veritas_ai_bundle import (
 )
 from .veritas_ai_verify import (
     _signature_entries,
+    resolve_identity_pubkey,
     validate_epistemic_mass_section,
     validate_op_return_hex,
 )
@@ -123,8 +124,9 @@ def _collect_claimant_pubkeys(doc: Doc) -> Tuple[Set[str], bool]:
     mismatch = False
 
     ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else {}
-    raw_ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
-    ident_pub = _hex64(raw_ident_pub)
+    ident_pub, ident_errs = resolve_identity_pubkey(ident)
+    if ident_errs:
+        mismatch = True
     if ident_pub:
         claimant_pks.add(ident_pub)
 
@@ -133,7 +135,7 @@ def _collect_claimant_pubkeys(doc: Doc) -> Tuple[Set[str], bool]:
         if ep:
             claimant_pks.add(ep)
         exp_p = str(entry.get("explicit_pubkey") or "").strip().lower()
-        if raw_ident_pub and exp_p and exp_p != raw_ident_pub:
+        if ident_pub and exp_p and exp_p != ident_pub:
             mismatch = True
 
     sigs = doc.get("signatures")
@@ -142,7 +144,7 @@ def _collect_claimant_pubkeys(doc: Doc) -> Tuple[Set[str], bool]:
         sp = _hex64(raw_sp)
         if sp:
             claimant_pks.add(sp)
-        if raw_ident_pub and raw_sp and raw_sp != raw_ident_pub:
+        if ident_pub and raw_sp and raw_sp != ident_pub:
             mismatch = True
 
     return claimant_pks, mismatch
@@ -226,6 +228,8 @@ def _mass(doc: Doc) -> Reason:
             or "quorum_sigs" in blob
             or "challenger_sig" in blob
             or "bundle_digest" in blob
+            or "alias mismatch" in blob
+            or "key_type" in blob
         ):
             return "SIGNATURE"
         return "SCHEMA"
@@ -298,6 +302,10 @@ def _l1(doc: Doc) -> Reason:
 
 
 def _signature(doc: Doc, content_sha256: str) -> Reason:
+    ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else {}
+    ident_pub, ident_errs = resolve_identity_pubkey(ident)
+    if ident_errs:
+        return "SIGNATURE"
     if "signatures" not in doc or doc.get("signatures") is None:
         return None
     sigs = doc.get("signatures")
@@ -305,8 +313,6 @@ def _signature(doc: Doc, content_sha256: str) -> Reason:
         return None
     if not isinstance(sigs, dict):
         return "SCHEMA"
-    ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else {}
-    ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
     sig_pub = str(sigs.get("pubkey") or "").strip().lower()
     if ident_pub and sig_pub and ident_pub != sig_pub:
         return "SIGNATURE"
@@ -316,7 +322,7 @@ def _signature(doc: Doc, content_sha256: str) -> Reason:
             return "SIGNATURE"
     if not isinstance(sig_hex, str) or not _HEX128.match(sig_hex):
         return "SIGNATURE"
-    pub = sigs.get("pubkey") or ident.get("taproot_xonly") or ""
+    pub = sigs.get("pubkey") or ident_pub or ""
     if not isinstance(pub, str) or not _HEX64.match(pub):
         return "SIGNATURE"
     scheme = str(sigs.get("scheme") or "").strip()

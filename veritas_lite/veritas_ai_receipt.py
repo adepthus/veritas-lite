@@ -147,6 +147,27 @@ def build_receipt_markdown(
     return "\n".join(lines)
 
 
+def write_receipt(
+    bundle: Dict[str, Any],
+    out_path: str,
+    *,
+    bundle_path: str = "",
+    content_path: Optional[str] = None,
+    content_sha256_live: Optional[str] = None,
+) -> str:
+    """Build and write a one-page Markdown Human Receipt to ``out_path``."""
+    md = build_receipt_markdown(
+        bundle,
+        bundle_path=bundle_path or str(out_path),
+        content_path=content_path,
+        content_sha256_live=content_sha256_live,
+    )
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(md, encoding="utf-8")
+    return str(out)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(
         description="Build a one-page Markdown audit receipt from a veritas_ai_bundle_v1 JSON."

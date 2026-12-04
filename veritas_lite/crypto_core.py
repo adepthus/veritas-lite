@@ -1,16 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Stateless BIP-86 derivation and BIP-340 Schnorr signing/verification.
+"""Stateless BIP-340 Schnorr signing/verification and domain-separated key derivation.
 
 License: Apache-2.0 (see LICENSE and NOTICE).
 
 No seed, mnemonic, or private key is persisted by this module. Callers pass
 bytes in; functions return and release them. Uses optional Rust `veritas_core`
 if installed, falling back transparently to `embit`.
+
+Key domain separation:
+  - AI logs, manifests, and bundles MUST sign with raw untweaked BIP-340 x-only
+    keys (`P`, `key_type="bip340-untweaked-xonly"`) via `generate_signing_keypair()`
+    or `derive_veritas_signing_key()` (`m/8374'/0'/<account>'/<role>/<index>`).
+  - `derive_bip86_receive()` (`m/86'/0'/0'/0/0`) is strictly reserved for
+    on-chain Taproot Fidelity Bond UTXOs (`bc1p...`, tweaked `Q = P + t*G`)
+    and MUST NEVER be used for AI log or manifest signing.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
+import os
 
 _LOG = logging.getLogger(__name__)
 
@@ -23,6 +32,9 @@ except ImportError as _exc:
     _RUST_CORE_AVAILABLE = False
 
 SCHNORR_SIGNATURE_LENGTH = 64
+VERITAS_SIGNING_PURPOSE = 8374
+VERITAS_DEFAULT_SIGNING_PATH = "m/8374'/0'/0'/0/0"
+KEY_TYPE_BIP340_UNTWEAKED = "bip340-untweaked-xonly"
 BIP86_RECEIVE_PATH = "m/86'/0'/0'/0/0"
 BIP86_EMBIT_PATH = "m/86h/0h/0h/0/0"
 
@@ -150,8 +162,86 @@ def verify_schnorr_digest(pubkey, digest: bytes, signature: bytes) -> bool:
     return _verify_digest32(pubkey, bytes(digest), signature, "verify_schnorr_digest")
 
 
+def generate_signing_keypair() -> dict:
+    """Generate a fresh CSPRNG raw untweaked BIP-340 Schnorr signing keypair.
+
+    Uses 32 bytes from ``os.urandom`` validated against secp256k1 order via
+    ``embit.ec.PrivateKey``. Never applies TapTweak.
+    """
+    from embit import ec
+
+    while True:
+        raw = os.urandom(32)
+        try:
+            priv = ec.PrivateKey(raw)
+        except Exception:
+            continue
+        break
+    pub = priv.get_public_key()
+    return {
+        "schema": "veritas_signing_key_v1",
+        "key_type": KEY_TYPE_BIP340_UNTWEAKED,
+        "pubkey_xonly": bytes(pub.sec()[1:]).hex(),
+        "privkey_hex": bytes(priv.secret).hex(),
+        "origin": "csprng-32b",
+    }
+
+
+def derive_veritas_signing_key(
+    seed: bytes,
+    *,
+    account: int = 0,
+    role: int = 0,
+    index: int = 0,
+    include_secret: bool = False,
+) -> dict:
+    """Derive a domain-separated raw untweaked BIP-340 signing key at ``m/8374'/0'/<account>'/<role>/<index>``.
+
+    ``role`` must be in ``(0, 1, 2)`` (0=agent/author, 1=verifier, 2=challenger) and
+    ``0 <= account, index < 2**31``. Returns raw untweaked x-only pubkey ``P``
+    (TapTweak is NEVER applied).
+    """
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) < 16:
+        raise ValueError("seed must be bytes of at least 16 bytes")
+    if isinstance(account, bool) or not isinstance(account, int) or not (0 <= account < (1 << 31)):
+        raise ValueError(f"account must be an int in [0, 2**31), got {account!r}")
+    if isinstance(role, bool) or not isinstance(role, int) or role not in (0, 1, 2):
+        raise ValueError(f"role must be 0, 1, or 2, got {role!r}")
+    if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < (1 << 31)):
+        raise ValueError(f"index must be an int in [0, 2**31), got {index!r}")
+
+    from embit import bip32
+
+    path_str = f"m/{VERITAS_SIGNING_PURPOSE}'/0'/{account}'/{role}/{index}"
+    embit_path = f"m/{VERITAS_SIGNING_PURPOSE}h/0h/{account}h/{role}/{index}"
+
+    root = bip32.HDKey.from_seed(bytes(seed))
+    child = root.derive(embit_path)
+    pub = child.key.get_public_key()
+    pubkey_xonly = bytes(pub.sec()[1:]).hex()
+
+    out = {
+        "schema": "veritas_signing_key_v1",
+        "key_type": KEY_TYPE_BIP340_UNTWEAKED,
+        "path": path_str,
+        "account": account,
+        "role": role,
+        "index": index,
+        "pubkey_xonly": pubkey_xonly,
+        "origin": "bip32-m8374",
+    }
+    if include_secret:
+        out["privkey_hex"] = bytes(child.key.secret).hex()
+    return out
+
+
 def derive_bip86_receive(seed: bytes) -> dict:
     """Derive m/86'/0'/0'/0/0 from a BIP-39 seed. Seed is never written to disk.
+
+    STRICTLY RESERVED for on-chain Taproot Fidelity Bonds / L1 UTXO custody
+    (P2TR ``bc1p...`` addresses). NEVER use m/86' for AI log, manifest, or
+    bundle signing; use ``generate_signing_keypair()`` or
+    ``derive_veritas_signing_key()`` (m/8374') instead.
 
     Exposes both Taproot untweaked `internal_xonly` (P) and BIP-341 tweaked
     `output_xonly` (Q) alongside the backward-compatible `xonly` (= `internal_xonly`)

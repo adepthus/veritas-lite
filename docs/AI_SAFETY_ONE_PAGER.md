@@ -17,9 +17,9 @@ Inside mutable local memory or centralized telemetry logs, an autonomous system 
 `veritas-lite` is a minimal, Apache-2.0, zero-GUI Python toolkit (`embit` sole dependency) providing three concrete safety primitives:
 
 1. **Anti-Branching Agent Flight Recorder (`veritas_iteration_loop.py`):**
-   - Every critical agent step commits `(hypothesis, falsifier, input_sha256, procedure_sha256, output_sha256)` into an append-only, file-locked, `fsync`'d JSONL hash chain (`rolling_hash`) with optional BIP-340 Schnorr signatures.
+   - Every critical agent step commits `(hypothesis, falsifier, input_sha256, procedure_sha256, output_sha256)` into an append-only, file-locked, `fsync`'d JSONL hash chain (`rolling_hash`, `< 1–15 ms` local hot path) signed with raw untweaked BIP-340 Schnorr keys (`veritas-lite keygen` / `m/8374'`, distinct from `m/86'` Taproot Fidelity Bond UTXO custody).
    - Any 1-byte modification, omitted step, or rollback causes immediate fail-closed verification failure and refuses further appends.
-   - Periodic Merkle/tip anchoring to Bitcoin Mainnet (`OP_RETURN <= 80 B` / OpenTimestamps) or RFC 3161 externalizes history outside the agent's mutable environment.
+   - Asynchronous 3-tier externalization never blocks the hot path: **Tier 1 (Default)** folds N steps/bundles via RFC 6962 SHA-256 Merkle (`veritas-lite batch`) into one OpenTimestamps proof; **Tier 2 (Optional Sovereign)** anchors a single `37 B` `VRT1` epoch root (`<= 80 B / 83 B` prunable `OP_RETURN`, with stdlib BLAKE2b-256 defense-in-depth and an optional `32 B` dual-hash combiner); **Tier 3 (Optional Compliance Bridge)** connects to an external RFC 3161 X.509/PKI TSA outside the zero-CA core TCB.
 
 2. **Orthogonal Epistemic Decomposition & Anti-Self-Certification (`veritas_engine.py`, `veritas_ai_verify.py`):**
    - Formally separates commitment revision cost (`M_irreversibility`) from verification state (`M_verifiability` in `{UNVERIFIED, CHALLENGED, SETTLED_BY_ORACLE, SETTLED_BY_CONSENSUS}`).

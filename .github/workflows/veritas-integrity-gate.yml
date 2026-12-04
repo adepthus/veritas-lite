@@ -2,13 +2,21 @@ name: Veritas Integrity Gate
 
 on:
   push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
     paths:
       - "examples/sample_dataset/**"
       - "veritas_lite/**"
+      - "scripts/**"
+      - ".github/workflows/veritas-integrity-gate.yml"
   pull_request:
     paths:
       - "examples/sample_dataset/**"
       - "veritas_lite/**"
+      - "scripts/**"
+      - ".github/workflows/veritas-integrity-gate.yml"
 
 jobs:
   integrity-gate:
@@ -20,8 +28,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
       - name: Install veritas-lite
-        run: python -m pip install --upgrade pip && python -m pip install -e .
+        run: python -m pip install -e .
 
       - name: Verify sample dataset directory matches frozen manifest
         run: >
@@ -35,3 +46,38 @@ jobs:
           --bundle examples/sample_dataset/manifest.bundle.json
           --content examples/sample_dataset/manifest.json
           --require-canonical-mass
+
+      - name: Fail-closed negative smoke test on 1-byte tampered manifest
+        run: |
+          python - <<'EOF'
+          import pathlib
+          import subprocess
+          import tempfile
+
+          orig = pathlib.Path("examples/sample_dataset/manifest.json").read_bytes()
+          tampered = bytearray(orig)
+          tampered[-2] ^= 0x01
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tampered_path = pathlib.Path(tmp) / "manifest.tampered.json"
+              tampered_path.write_bytes(bytes(tampered))
+              proc = subprocess.run(
+                  [
+                      "veritas-lite",
+                      "gate",
+                      "--bundle",
+                      "examples/sample_dataset/manifest.bundle.json",
+                      "--content",
+                      str(tampered_path),
+                      "--require-canonical-mass",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              print(proc.stdout)
+              if proc.stderr:
+                  print(proc.stderr)
+              assert proc.returncode != 0, "Expected non-zero exit on 1-byte tampered manifest.json"
+              assert "Integrity Gate: FAIL" in proc.stdout, f"Unexpected stdout: {proc.stdout!r}"
+          EOF

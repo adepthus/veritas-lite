@@ -9,15 +9,52 @@ OpenTimestamps) + RFC 3161 and never requires or imports this module.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Dict, List, Tuple, Union
 
 from ..veritas_ai_verify import validate_op_return_hex
-from ..veritas_engine import build_op_return_script
+from ..veritas_engine import build_epoch_op_return_script, build_op_return_script
 
 FINAL_DUAL_RAIL_INTENT = "final_version_dual_rail"
 FINAL_DUAL_RAIL_TARGET = "both_independent_utxo"
+DUAL_HASH_COMBINER_DOMAIN = b"veritas/dual-hash/v1\x00"
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _coerce_32b(val: Union[bytes, bytearray, str], label: str) -> bytes:
+    if isinstance(val, (bytes, bytearray)):
+        raw = bytes(val)
+        if len(raw) != 32:
+            raise ValueError(f"{label} must be 32 bytes, got {len(raw)}")
+        return raw
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s.startswith("0x"):
+            s = s[2:]
+        if not _HEX64.match(s):
+            raise ValueError(f"{label} must be a 64-char hex digest")
+        return bytes.fromhex(s)
+    raise TypeError(f"{label} must be bytes or 64-hex str, got {type(val).__name__}")
+
+
+def compute_dual_hash_commitment(
+    sha256_v: Union[bytes, bytearray, str],
+    blake2b_v: Union[bytes, bytearray, str],
+) -> str:
+    """Domain-separated 32 B combiner: ``SHA256(b"veritas/dual-hash/v1\\x00" || sha256_32b || blake2b_32b)``."""
+    sha_32 = _coerce_32b(sha256_v, "sha256_v")
+    blake_32 = _coerce_32b(blake2b_v, "blake2b_v")
+    return hashlib.sha256(DUAL_HASH_COMBINER_DOMAIN + sha_32 + blake_32).hexdigest()
+
+
+def build_dual_hash_epoch_op_return_hex(
+    sha256_root: Union[bytes, bytearray, str],
+    blake2b_root: Union[bytes, bytearray, str],
+) -> str:
+    """Build a 39-byte VRT1 (flag 0x02) OP_RETURN script hex over the 32 B dual-hash commitment."""
+    combined_hex = compute_dual_hash_commitment(sha256_root, blake2b_root)
+    return build_epoch_op_return_script(combined_hex, dual_combiner=True).hex()
 
 
 def build_dual_rail_final_l1(

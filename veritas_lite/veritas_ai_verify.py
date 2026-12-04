@@ -108,6 +108,42 @@ def validate_op_return_hex(opr_hex: str) -> List[str]:
     return errs
 
 
+def resolve_identity_pubkey(identity: Any) -> Tuple[Optional[str], List[str]]:
+    """Resolve and validate the untweaked BIP-340 x-only pubkey from ``identity``.
+
+    Accepts ``pubkey_xonly`` (canonical) and/or ``taproot_xonly`` (legacy alias).
+    Fails closed when both are non-empty and disagree, or when ``key_type`` is
+    present and non-empty and not equal to ``"bip340-untweaked-xonly"``.
+    """
+    if not isinstance(identity, dict):
+        return None, []
+
+    errs: List[str] = []
+    raw_kt_val = identity.get("key_type")
+    if raw_kt_val is not None:
+        raw_kt = str(raw_kt_val).strip()
+        if raw_kt and raw_kt != "bip340-untweaked-xonly":
+            errs.append(
+                f"identity: unsupported key_type={raw_kt!r} (expected 'bip340-untweaked-xonly')"
+            )
+
+    raw_pk = str(identity.get("pubkey_xonly") or "").strip().lower()
+    raw_tap = str(identity.get("taproot_xonly") or "").strip().lower()
+
+    if raw_pk and not _HEX64.match(raw_pk):
+        errs.append("identity: pubkey_xonly is not a valid 64-char hex x-only pubkey")
+    if raw_tap and not _HEX64.match(raw_tap):
+        errs.append("identity: taproot_xonly is not a valid 64-char hex x-only pubkey")
+
+    if raw_pk and raw_tap and raw_pk != raw_tap:
+        errs.append("identity: pubkey_xonly != taproot_xonly (alias mismatch)")
+
+    if errs:
+        return None, errs
+
+    return (raw_pk or raw_tap or None), []
+
+
 def validate_epistemic_mass_section(
     epistemic_mass: Any,
     *,
@@ -123,17 +159,13 @@ def validate_epistemic_mass_section(
     errs: List[str] = []
     notes: List[str] = []
 
-    eff_claimant_pk = str(
-        claimant_pubkey
-        or (identity.get("taproot_xonly") if isinstance(identity, dict) else "")
-        or ""
-    ).strip() or None
+    ident_pub, ident_errs = resolve_identity_pubkey(identity)
+    errs.extend(ident_errs)
+
+    eff_claimant_pk = str(claimant_pubkey or ident_pub or "").strip() or None
 
     eff_claimant_set: Set[str] = set()
-    for raw_pk in (
-        claimant_pubkey,
-        identity.get("taproot_xonly") if isinstance(identity, dict) else None,
-    ):
+    for raw_pk in (claimant_pubkey, ident_pub):
         s_pk = str(raw_pk or "").strip().lower()
         if s_pk and _HEX64.match(s_pk):
             eff_claimant_set.add(s_pk)
@@ -313,7 +345,9 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
     if sigs is None:
         return []
     ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
-    default_pub = str(ident.get("taproot_xonly") or "").strip()
+    ident_pub, ident_errs = resolve_identity_pubkey(ident)
+    default_pub = ident_pub or ""
+    ident_invalid = "; ".join(ident_errs) if ident_errs else ""
     entries: List[Dict[str, str]] = []
     if isinstance(sigs, dict):
         sig_hex = str(sigs.get("schnorr_hex") or sigs.get("sig") or "").strip()
@@ -321,13 +355,16 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
         scheme = str(sigs.get("scheme") or "").strip()
         bundle_digest = str(sigs.get("bundle_digest") or "").strip()
         if sig_hex:
-            entries.append({
+            entry = {
                 "sig": sig_hex,
                 "pubkey": explicit_pub or default_pub,
                 "explicit_pubkey": explicit_pub,
                 "scheme": scheme,
                 "bundle_digest": bundle_digest,
-            })
+            }
+            if ident_invalid and not explicit_pub:
+                entry["invalid"] = ident_invalid
+            entries.append(entry)
         elif sigs:
             entries.append({
                 "sig": "",
@@ -335,19 +372,22 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
                 "explicit_pubkey": explicit_pub,
                 "scheme": scheme,
                 "bundle_digest": bundle_digest,
-                "invalid": "incomplete signature metadata (non-empty signatures object missing schnorr_hex)",
+                "invalid": ident_invalid or "incomplete signature metadata (non-empty signatures object missing schnorr_hex)",
             })
     elif isinstance(sigs, list):
         for item in sigs:
             if isinstance(item, dict):
                 explicit_pub = str(item.get("pubkey") or "").strip()
-                entries.append({
+                entry = {
                     "sig": str(item.get("sig") or item.get("schnorr_hex") or "").strip(),
                     "pubkey": explicit_pub or default_pub,
                     "explicit_pubkey": explicit_pub,
                     "scheme": str(item.get("scheme") or "").strip(),
                     "bundle_digest": str(item.get("bundle_digest") or "").strip(),
-                })
+                }
+                if ident_invalid and not explicit_pub:
+                    entry["invalid"] = ident_invalid
+                entries.append(entry)
             else:
                 entries.append({
                     "sig": "",
@@ -378,7 +418,8 @@ def _collect_claimant_pubkeys(
     mismatch_errs: List[str] = []
 
     ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
-    ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
+    ident_pub, ident_errs = resolve_identity_pubkey(ident)
+    mismatch_errs.extend(ident_errs)
     if ident_pub and _HEX64.match(ident_pub):
         claimant_set.add(ident_pub)
 
@@ -391,7 +432,7 @@ def _collect_claimant_pubkeys(
         if ident_pub and exp_p and exp_p != ident_pub:
             mismatch_errs.append(
                 f"signatures[{idx}]: pubkey mismatch "
-                f"(signature pubkey={exp_p[:16]}... != identity.taproot_xonly={ident_pub[:16]}...)"
+                f"(signature pubkey={exp_p[:16]}... != identity={ident_pub[:16]}...)"
             )
 
     sigs_raw = bundle.get("signatures")
@@ -402,7 +443,7 @@ def _collect_claimant_pubkeys(
         if ident_pub and raw_sp and raw_sp != ident_pub and not sig_entries:
             mismatch_errs.append(
                 f"signatures: pubkey mismatch "
-                f"(signature pubkey={raw_sp[:16]}... != identity.taproot_xonly={ident_pub[:16]}...)"
+                f"(signature pubkey={raw_sp[:16]}... != identity={ident_pub[:16]}...)"
             )
 
     return sorted(claimant_set), mismatch_errs
@@ -516,7 +557,7 @@ def verify_bundle_dict(
                 errs.append(f"signatures[{idx}]: {e['invalid']}")
                 continue
             if not e["pubkey"]:
-                errs.append(f"signatures[{idx}]: missing public key (identity.taproot_xonly)")
+                errs.append(f"signatures[{idx}]: missing public key (identity.pubkey_xonly / identity.taproot_xonly)")
                 continue
             scheme = e.get("scheme") or ""
             if scheme == BUNDLE_SIG_SCHEME_V1:

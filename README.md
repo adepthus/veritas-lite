@@ -1,10 +1,27 @@
-# Veritas Lite (`veritas-lite` v1.1.0)
+# Veritas Lite (`veritas-lite` v1.1.1)
 
 > **Truth for AI, not AI as truth.**  
 > **Think `age` or `minisign` for AI provenance:** a small, auditable Trusted Computing Base (TCB) with zero CA, zero OIDC, and zero cloud dependency — paired with a **Pre-Execution Tool Gate (`VeritasToolGate`)**, append-only **Agent Flight Recorder**, and cryptographic **Anti-Self-Certification**.
 
 `veritas-lite` is a minimal, zero-GUI cryptographic provenance toolkit and fail-closed integrity verifier (`embit` is the sole runtime dependency).  
 License: **Apache-2.0** (code; see [LICENSE](LICENSE) and [NOTICE](NOTICE)) · **CC-BY-4.0** (specifications under `docs/`).
+
+The installable core is `veritas_lite` without `extensions/`. `veritas_lite/extensions/robot_mesh` is an optional mission harness. It is not imported by the core, and it is not the Safety PLC.
+
+## 30 seconds to fail-closed
+
+```bash
+veritas-lite step --chain agent_log.jsonl \
+  --hypothesis "Deploy policy v2 only if eval accuracy >= 0.95" \
+  --falsifier "Any benchmark regression below 0.95 aborts release" \
+  --input-text "eval_suite_v2" --procedure-text "harness_r1" --output-text "acc=0.97"
+
+# Flip one byte in agent_log.jsonl, then:
+veritas-lite verify-chain agent_log.jsonl
+# exit status is not 0. The chain is refused.
+```
+
+`python examples/demo_30s.py` runs the same class of checks, including a signed bundle and a one-byte manifest tamper.
 
 ---
 
@@ -87,10 +104,24 @@ veritas-lite gate --bundle manifest.bundle.json --content manifest.json --requir
    - Every new commitment and agent step starts strictly at `UNVERIFIED`.
    - A claimant (`claimant_pubkey`) is cryptographically forbidden from unilaterally promoting its own commitment to `SETTLED_BY_ORACLE` or `SETTLED_BY_CONSENSUS`.
    - Settled and challenged states require **verified BIP-340 Schnorr signatures** (`verifier_sigs`, `quorum_sigs`, `challenger_sig`) from independent keys (`!= claimant_pubkey`) bound strictly to **`bundle_digest`** (`veritas/settle/v1`, `veritas/challenge/v1`), preventing a verdict for Alice's `ai_claim` from being transplanted onto Bob's `ai_claim` for the same file.
-4. **Pre-Execution Gating (`VeritasToolGate`) & Chain-Neutral Core**
-   - Closes the post-hoc selective-logging gap for tool-calling agents by committing `PRE_EXECUTION` state before side effects execute.
-   - Default anchoring standard: **Bitcoin Mainnet (`OP_RETURN <= 80 B` + OpenTimestamps) + RFC 3161 + BIP-340 Schnorr (`m/86'/0'/0'/0/0`)**.
+4. **Pre-Execution Gating (`VeritasToolGate`), Key Domain Separation & 3-Tier Anchoring**
+   - Closes the post-hoc selective-logging gap for tool-calling agents by committing `PRE_EXECUTION` state (`fsync`, `<1–15 ms` local hot path) before side effects execute.
+   - **Key Domain Separation (`m/8374'` vs `m/86'`):** AI logs, manifests, and bundles sign strictly with raw untweaked BIP-340 x-only keys (`P`, `key_type="bip340-untweaked-xonly"`) via `veritas-lite keygen` (CSPRNG or `m/8374'/0'/<account>'/<role>/<index>`). Legacy `taproot_xonly` aliases must match `pubkey_xonly` fail-closed. `m/86'/0'/0'/0/0` (`derive_bip86_receive`) is strictly reserved for on-chain Taproot Fidelity Bond UTXOs (`bc1p...`, tweaked `Q`).
+   - **3-Tier Asynchronous Anchoring + BLAKE2b Combiner:** Local `fsync` never waits on external anchoring; N steps/bundles fold via RFC 6962 SHA-256 Merkle (`0x00`/`0x01`) into Tier 1 OTS (default, zero-spam), Tier 2 periodic `37 B` `VRT1` `OP_RETURN` (`<= 80 B / 83 B`), or Tier 3 optional RFC 3161 X.509/PKI compliance bridge (outside zero-CA core TCB). Stdlib BLAKE2b-256 provides local defense-in-depth and an optional `32 B` dual-hash combiner (`SHA256("veritas/dual-hash/v1\x00" || sha256 || blake2b)`).
    - Zero GUI imports, zero token, zero cloud dependency, zero telemetry.
+
+---
+
+## Anchoring Tiers & Cryptographic Separation
+
+| Layer / Tier | Mechanism | Latency / Footprint | Trust Boundary |
+|---|---|---|---|
+| **Hot Path (Sync)** | `VeritasToolGate` + `veritas_flight_recorder_v1` (`fsync`) | `< 1–15 ms` local disk | Local anti-branching hash chain + BIP-340 sigs (`m/8374'` / CSPRNG `P`) |
+| **Tier 1 (Default Async)** | Merkle-batched OpenTimestamps (`veritas-lite batch` -> `ots_target_digest_sha256`) | Zero on-chain spam (1 root / epoch) | Permissionless Bitcoin block-header commitment (offline verify) |
+| **Tier 2 (Optional Sovereign)** | Periodic `37 B` `VRT1` epoch `OP_RETURN` (`VRT1 \|\| flag \|\| 32B_root`, `39 B` script) | `<= 80 B` payload / `<= 83 B` script | Self-contained prunable L1 commitment; `m/86'` reserved for bond UTXOs (`Q`) |
+| **Tier 3 (Optional Compliance)** | RFC 3161 TSA (`build_rfc3161_timestamp_req` / strict DER parser) | Asynchronous HTTP/DER | **External X.509/PKI bridge** for enterprise/eIDAS (outside zero-CA core TCB) |
+
+- **BLAKE2b-256 & 32 B Dual-Hash Combiner:** `content_blake2b` and `blake2b_` Seal IDs provide stdlib local algorithmic agility alongside SHA-256. When dual-hash L1 commitment is desired, `extensions/dual_rail.py` computes `SHA256(b"veritas/dual-hash/v1\x00" || sha256_root || blake2b_root)` (flag `0x02`) so the `VRT1` `OP_RETURN` remains `37 B` (`39 B` script).
 
 ---
 
@@ -106,15 +137,18 @@ veritas-lite gate --bundle manifest.bundle.json --content manifest.json --requir
 
 | Command | Purpose |
 |---|---|
+| `veritas-lite keygen` | Generate CSPRNG or derive (`m/8374'/0'/<account>'/<role>/<index>`) raw untweaked BIP-340 signing keypair (`bip340-untweaked-xonly`; `chmod 0600` with `--out`) |
 | `veritas-lite step` | Seal a causal agent step (stateless or append+fsync to `--chain` JSONL, optional BIP-340 signature) |
 | `veritas-lite verify-chain` | Fail-closed audit of an Agent Flight Recorder JSONL chain (detects 1-byte tamper, rollback, skipped step, self-certification) |
 | `veritas-lite manifest` | Freeze or verify a directory tree into deterministic `veritas_manifest_v1` (`root_sha256`) |
 | `veritas-lite bundle` | Build a `veritas_ai_bundle_v1` JSON with two-component `epistemic_mass` and optional BIP-340 signature |
-| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, and canonical `M_E` |
+| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, and canonical `M_E` |
 | `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--legacy-pl-check` for archived Polish scripts) |
 | `veritas-lite receipt` | Generate a one-page Markdown Human Receipt for auditors |
 | `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes) |
-| `veritas-lite op-return` | Build canonical Bitcoin Mainnet `OP_RETURN` scriptPubKey (`<= 80 B` data / `<= 83 B` script) |
+| `veritas-lite batch` | Batch verified flight-recorder steps, bundles, or SHA-256 digests into one RFC 6962 `veritas_epoch_batch_v1` Merkle epoch |
+| `veritas-lite verify-batch` | Fail-closed verification of a `veritas_epoch_batch_v1` JSON file (and optional `--leaf` inclusion check) |
+| `veritas-lite op-return` | Build canonical Bitcoin Mainnet `OP_RETURN` scriptPubKey (`<= 80 B` payload or `--epoch-root <64hex>` for `37 B` `VRT1` epoch script) |
 
 ---
 

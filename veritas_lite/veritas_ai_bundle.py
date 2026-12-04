@@ -158,10 +158,12 @@ def build_ai_bundle(
     signer_pub_hex: Optional[str] = None
 
     if sign_privkey is not None and sha:
-        from .crypto_core import xonly_pubkey_from_privkey
+        from .crypto_core import KEY_TYPE_BIP340_UNTWEAKED, xonly_pubkey_from_privkey
 
         signer_pub_hex = xonly_pubkey_from_privkey(sign_privkey).hex()
+        eff_identity.setdefault("pubkey_xonly", signer_pub_hex)
         eff_identity.setdefault("taproot_xonly", signer_pub_hex)
+        eff_identity.setdefault("key_type", KEY_TYPE_BIP340_UNTWEAKED)
 
     eff_seal = dict(seal or {})
     if not eff_seal.get("seal_id") and sha:
@@ -208,7 +210,9 @@ def build_ai_bundle(
             fidelity_bond_sats=fidelity_bond_sats,
             verifiability_state=verifiability_state,
             verifiability_evidence=verifiability_evidence,
-            claimant_pubkey=str(eff_identity.get("taproot_xonly") or "").strip() or None,
+            claimant_pubkey=str(
+                eff_identity.get("pubkey_xonly") or eff_identity.get("taproot_xonly") or ""
+            ).strip() or None,
             bundle_digest=b_digest,
             content_sha256=(sha or "").lower() or None,
         )
