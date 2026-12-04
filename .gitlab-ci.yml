@@ -1,0 +1,72 @@
+stages:
+  - test
+  - verify
+  - gate
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+cache:
+  paths:
+    - .cache/pip/
+
+.python_base:
+  before_script:
+    - python -m pip install --upgrade pip
+    - python -m pip install -e ".[dev]"
+
+test:python:
+  stage: test
+  extends: .python_base
+  parallel:
+    matrix:
+      - PYTHON_IMAGE: ["python:3.10-slim", "python:3.12-slim", "python:3.13-slim"]
+  image: $PYTHON_IMAGE
+  script:
+    - >
+      python -m pytest -v
+      tests/test_purity_guards.py
+      tests/test_public_api_contract.py
+      tests/test_redteam_round2.py
+      tests/test_redteam_crypto_and_epoch.py
+      tests/test_adversarial_v1_1.py
+      tests/test_check_vectors.py
+
+verify:release:
+  stage: verify
+  extends: .python_base
+  image: python:3.12-slim
+  script:
+    - python scripts/verify_release.py --check-only
+
+gate:supply_chain:
+  stage: gate
+  extends: .python_base
+  image: python:3.12-slim
+  script:
+    - veritas-lite manifest examples/sample_dataset/files --check examples/sample_dataset/manifest.json
+    - >
+      veritas-lite gate
+      --bundle examples/sample_dataset/manifest.bundle.json
+      --content examples/sample_dataset/manifest.json
+      --require-canonical-mass
+    - >
+      python -c "
+      import pathlib, shutil, subprocess, sys, tempfile
+      src = pathlib.Path('examples/sample_dataset/manifest.json')
+      bundle = pathlib.Path('examples/sample_dataset/manifest.bundle.json')
+      with tempfile.TemporaryDirectory() as td:
+          tampered = pathlib.Path(td) / 'manifest.tampered.json'
+          shutil.copy2(src, tampered)
+          raw = bytearray(tampered.read_bytes())
+          raw[0] ^= 0x01
+          tampered.write_bytes(bytes(raw))
+          proc = subprocess.run([
+              sys.executable, '-m', 'veritas_lite.cli', 'gate',
+              '--bundle', str(bundle),
+              '--content', str(tampered),
+              '--require-canonical-mass',
+          ], check=False)
+          assert proc.returncode != 0, 'Tampered manifest unexpectedly passed integrity gate!'
+      print('OK negative tamper gate rejected 1-byte mutation fail-closed')
+      "

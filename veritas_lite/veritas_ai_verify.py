@@ -115,8 +115,10 @@ def resolve_identity_pubkey(identity: Any) -> Tuple[Optional[str], List[str]]:
     Fails closed when both are non-empty and disagree, or when ``key_type`` is
     present and non-empty and not equal to ``"bip340-untweaked-xonly"``.
     """
-    if not isinstance(identity, dict):
+    if identity is None:
         return None, []
+    if not isinstance(identity, dict):
+        return None, ["identity must be a JSON object"]
 
     errs: List[str] = []
     raw_kt_val = identity.get("key_type")
@@ -485,7 +487,10 @@ def verify_bundle_dict(
     else:
         notes.append("no --content supplied: live file bytes were not re-hashed")
 
-    seal = bundle.get("seal") or {}
+    seal_raw = bundle.get("seal")
+    seal = seal_raw if isinstance(seal_raw, dict) else {}
+    if seal_raw is not None and not isinstance(seal_raw, dict):
+        errs.append("seal must be a JSON object")
     sid = str(seal.get("seal_id") or "")
     if sid:
         try:
@@ -500,8 +505,11 @@ def verify_bundle_dict(
     else:
         notes.append("seal_id empty")
 
-    l1 = bundle.get("l1") or {}
-    if isinstance(l1, dict) and l1.get("op_return_hex"):
+    l1_raw = bundle.get("l1")
+    if l1_raw is not None and not isinstance(l1_raw, dict):
+        errs.append("l1 must be a JSON object")
+    l1 = l1_raw if isinstance(l1_raw, dict) else {}
+    if l1.get("op_return_hex"):
         errs.extend(validate_op_return_hex(str(l1["op_return_hex"])))
 
     b_digest = compute_bundle_digest(bundle)

@@ -425,6 +425,9 @@ def build_epoch_batch(
     bundle_paths: Sequence[str] = (),
     leaf_digests: Sequence[str] = (),
     epoch_label: str = "",
+    require_signatures: bool = False,
+    require_envelope_signature: bool = False,
+    require_canonical_mass: bool = False,
 ) -> Dict[str, Any]:
     """Batch flight-recorder chain steps, signed bundles, and/or raw SHA-256 digests into one Merkle epoch.
 
@@ -438,7 +441,10 @@ def build_epoch_batch(
     if chain_path:
         from .veritas_iteration_loop import load_chain_jsonl, verify_chain_jsonl
 
-        ok, _count, msg = verify_chain_jsonl(chain_path)
+        ok, _count, msg = verify_chain_jsonl(
+            chain_path,
+            require_signatures=bool(require_signatures or require_envelope_signature),
+        )
         if not ok:
             raise ValueError(f"Flight-recorder chain verification failed: {msg}")
         steps = load_chain_jsonl(chain_path)
@@ -453,7 +459,12 @@ def build_epoch_batch(
         for bp in bundle_paths:
             with open(bp, "r", encoding="utf-8") as handle:
                 bundle_doc = json.load(handle)
-            b_errs, _ = verify_bundle_dict(bundle_doc)
+            b_errs, _ = verify_bundle_dict(
+                bundle_doc,
+                require_signature=bool(require_signatures),
+                require_envelope_signature=bool(require_envelope_signature),
+                require_canonical_mass=bool(require_canonical_mass),
+            )
             if b_errs:
                 raise ValueError(f"Bundle verification failed ({bp}): {'; '.join(b_errs)}")
             b_digest = compute_bundle_digest(bundle_doc)
@@ -507,6 +518,8 @@ def verify_epoch_batch(
         return False, ["epoch batch is not a JSON object"]
     if batch_doc.get("schema") != EPOCH_BATCH_SCHEMA:
         errs.append(f"schema != {EPOCH_BATCH_SCHEMA!r}")
+    if batch_doc.get("merkle_spec") != EPOCH_MERKLE_SPEC:
+        errs.append(f"merkle_spec != {EPOCH_MERKLE_SPEC!r}")
 
     raw_root = batch_doc.get("merkle_root_sha256")
     if not isinstance(raw_root, str) or not _HEX64_RE.match(raw_root.strip()):
@@ -527,6 +540,8 @@ def verify_epoch_batch(
     else:
         try:
             parsed_opr = parse_epoch_op_return_hex(opr_hex)
+            if parsed_opr["dual_combiner"] or parsed_opr["flags"] != EPOCH_FLAG_SHA256_MERKLE:
+                errs.append("sovereign_op_return_hex must use sha256_merkle flag (0x01)")
             if parsed_opr["merkle_root_sha256"] != root_hex:
                 errs.append("sovereign_op_return_hex root != merkle_root_sha256")
         except ValueError as exc:

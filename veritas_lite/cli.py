@@ -56,9 +56,9 @@ def _cmd_step(args) -> int:
         print("FAIL step: input, procedure, and output are required", file=sys.stderr)
         return 2
 
-    privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
-    expected_pub = xonly_pubkey_from_privkey(privkey).hex() if privkey else None
     try:
+        privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
+        expected_pub = xonly_pubkey_from_privkey(privkey).hex() if privkey else None
         if args.chain:
             step = append_step_jsonl(
                 args.chain,
@@ -85,7 +85,7 @@ def _cmd_step(args) -> int:
         ok = verify_chain([step], require_signatures=bool(privkey))
         print(f"OK step #{step.index} [{step.verifiability}] verified={ok} rolling_hash={step.rolling_hash}")
         return 0 if ok else 1
-    except (IterationLoopError, ValueError) as exc:
+    except (IterationLoopError, ValueError, TypeError) as exc:
         print(f"FAIL step: {exc}", file=sys.stderr)
         return 1
 
@@ -114,13 +114,17 @@ def _cmd_manifest(args) -> int:
 
 
 def _cmd_bundle(args) -> int:
-    privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
-    bundle = build_ai_bundle(
-        content_path=args.content,
-        ai_claim=args.claim or "",
-        sign_privkey=privkey,
-    )
-    out = write_ai_bundle(bundle, args.out)
+    try:
+        privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
+        bundle = build_ai_bundle(
+            content_path=args.content,
+            ai_claim=args.claim or "",
+            sign_privkey=privkey,
+        )
+        out = write_ai_bundle(bundle, args.out)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"FAIL bundle: {exc}", file=sys.stderr)
+        return 1
     print(f"OK bundle -> {out}")
     return 0
 
@@ -187,16 +191,16 @@ def _cmd_op_return(args) -> int:
         return 2
 
     raw = args.payload
-    if raw.startswith("0x"):
-        payload = bytes.fromhex(raw[2:])
-    elif len(raw) % 2 == 0 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
-        payload = bytes.fromhex(raw)
-    else:
-        payload = raw.encode("utf-8")
     try:
+        if raw.startswith("0x"):
+            payload = bytes.fromhex(raw[2:])
+        elif len(raw) % 2 == 0 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+            payload = bytes.fromhex(raw)
+        else:
+            payload = raw.encode("utf-8")
         script = build_op_return_script(payload)
-    except ValueError as exc:
-        print(f"FAIL {exc}", file=sys.stderr)
+    except (ValueError, TypeError) as exc:
+        print(f"FAIL op-return: {exc}", file=sys.stderr)
         return 1
     print(script.hex())
     return 0
@@ -226,7 +230,9 @@ def _cmd_keygen(args) -> int:
         parent = os.path.dirname(os.path.abspath(args.out))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as handle:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(args.out, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(key_doc, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
         try:
@@ -263,6 +269,9 @@ def _cmd_batch(args) -> int:
             bundle_paths=args.bundle or (),
             leaf_digests=args.digest or (),
             epoch_label=args.label or "",
+            require_signatures=args.require_signatures,
+            require_envelope_signature=args.require_envelope_signature,
+            require_canonical_mass=args.require_canonical_mass,
         )
     except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
         print(f"FAIL batch: {exc}", file=sys.stderr)
@@ -395,6 +404,9 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--bundle", action="append", default=[], help="Signed/verified veritas_ai_bundle_v1 JSON (repeatable)")
     batch.add_argument("--digest", action="append", default=[], help="Raw 64-hex SHA-256 leaf digest (repeatable)")
     batch.add_argument("--label", default="", help="Optional epoch label")
+    batch.add_argument("--require-signatures", action="store_true", help="Require BIP-340 signatures on batched chain steps and bundles")
+    batch.add_argument("--require-envelope-signature", action="store_true", help="Require veritas/bundle-sig/v1 envelope signatures on batched bundles")
+    batch.add_argument("--require-canonical-mass", action="store_true", help="Require canonical epistemic_mass recomputation on batched bundles")
     batch.add_argument("-o", "--out", help="Write veritas_epoch_batch_v1 JSON to file")
     batch.set_defaults(func=_cmd_batch)
 

@@ -1,6 +1,8 @@
 # Veritas Lite (`veritas-lite` v1.1.1)
 
 > **Truth for AI, not AI as truth.**  
+> A lightweight, serverless, CA-free cryptographic black box for AI agents and autonomous systems — built from proven primitives (`SHA-256`, `BIP-340`, `RFC 6962`, `OTS`), combining pre-execution gating before side effects with a strict separation between commitment irreversibility and claim truthfulness.  
+> *(PL: „Lekka, bezserwerowa i bez-CA czarna skrzynka kryptograficzna dla agentów AI i systemów autonomicznych — zbudowana ze sprawdzonych prymitywów (SHA-256, BIP-340, RFC 6962, OTS), która łączy bramkowanie przed skutkiem ubocznym z twardym rozdziałem nieodwracalności zapisu od prawdziwości twierdzenia.”)*  
 > **Think `age` or `minisign` for AI provenance:** a small, auditable Trusted Computing Base (TCB) with zero CA, zero OIDC, and zero cloud dependency — paired with a **Pre-Execution Tool Gate (`VeritasToolGate`)**, append-only **Agent Flight Recorder**, and cryptographic **Anti-Self-Certification**.
 
 `veritas-lite` is a minimal, zero-GUI cryptographic provenance toolkit and fail-closed integrity verifier (`embit` is the sole runtime dependency).  
@@ -90,7 +92,7 @@ veritas-lite gate --bundle manifest.bundle.json --content manifest.json --requir
 
 ---
 
-## Core Architectural Invariants (`v1.1.0`)
+## Core Architectural Invariants (`v1.1.1`)
 
 1. **Two-Layer Envelope Binding (`veritas/bundle-sig/v1` + `bundle_digest`)**
    - **Layer 1 (Author's Immutable Commitment):** BIP-340 Schnorr signs the canonical JSON of `{schema, created_at, content_sha256, content_blake2b, content_name, identity, seal, ai_claim}` and defines `bundle_digest = SHA-256(...)`. Mutating `ai_claim`, `created_at`, `content_name`, `seal`, or `identity` invalidates the signature fail-closed.

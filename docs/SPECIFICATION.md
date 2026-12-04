@@ -82,7 +82,7 @@ An append-only causal chain of agent steps (`IterationStep`) persisted as file-l
   - `derive_bip86_receive` (`m/86'/0'/0'/0/0`) exposes untweaked `internal_xonly` ($P$) and BIP-341 tweaked `output_xonly` ($Q$) for `bc1p` witness programs and is strictly reserved for on-chain Taproot Fidelity Bond UTXOs — never for AI log or manifest signing.
 - **BLAKE2b-256 Local Defense-in-Depth:** `content_blake2b` and `blake2b_` Seal IDs provide stdlib secondary hashing alongside SHA-256, and can be bound into L1 via the `32 B` dual-hash combiner above.
 
-## 2. Threat model and security boundaries
+## 5. Threat model and security boundaries
 
 | Boundary | What this process enforces | What it does not enforce |
 |---|---|---|

@@ -370,3 +370,135 @@ def test_dual_hash_combiner_32b_and_epoch_op_return():
     assert parsed["flags"] == EPOCH_FLAG_DUAL_COMBINER
     assert parsed["dual_combiner"] is True
     assert parsed["merkle_root_sha256"] == expected
+
+
+# ---------------------------------------------------------------------------
+# 5. Audit Hardening Regressions (F-03, F-04, F-05, F-07, F-08, F-09)
+# ---------------------------------------------------------------------------
+
+def test_missing_content_path_fails_closed(tmp_path, capsys):
+    missing = tmp_path / "does_not_exist.bin"
+    with pytest.raises(FileNotFoundError, match="Content file not found"):
+        build_ai_bundle(content_path=str(missing), ai_claim="claim")
+
+    out_bundle = tmp_path / "out.bundle.json"
+    rc = cli_main(["bundle", "--content", str(missing), "--out", str(out_bundle)])
+    assert rc == 1
+    assert not out_bundle.exists()
+    assert "FAIL bundle:" in capsys.readouterr().err
+
+
+def test_verify_epoch_batch_rejects_bad_merkle_spec_and_dual_flag():
+    digest = hashlib.sha256(b"leaf-a").hexdigest()
+    batch = build_epoch_batch(leaf_digests=[digest], epoch_label="parity-check")
+    ok, errs = verify_epoch_batch(batch)
+    assert ok is True and errs == []
+
+    bad_spec = copy.deepcopy(batch)
+    bad_spec["merkle_spec"] = "sha256-untagged-v0"
+    ok_spec, errs_spec = verify_epoch_batch(bad_spec)
+    assert ok_spec is False
+    assert any("merkle_spec" in e for e in errs_spec)
+
+    bad_flag = copy.deepcopy(batch)
+    bad_flag["sovereign_op_return_hex"] = build_epoch_op_return_script(
+        bytes.fromhex(batch["merkle_root_sha256"]),
+        dual_combiner=True,
+    ).hex()
+    ok_flag, errs_flag = verify_epoch_batch(bad_flag)
+    assert ok_flag is False
+    assert any("0x01" in e for e in errs_flag)
+
+
+def test_non_object_bundle_sections_fail_closed_without_crash():
+    from veritas_lite.veritas_ai_bundle import validate_ai_bundle_structure
+
+    base = build_ai_bundle(content_bytes=b"payload", ai_claim="ok")
+
+    for field, bad_val in (("seal", "not-a-dict"), ("identity", ["bad"]), ("l1", 123)):
+        mutated = copy.deepcopy(base)
+        mutated[field] = bad_val
+        struct_errs = validate_ai_bundle_structure(mutated)
+        assert any(f"{field} must be a JSON object" in e for e in struct_errs)
+        v_errs, _ = verify_bundle_dict(mutated)
+        assert any(f"{field} must be a JSON object" in e for e in v_errs)
+
+
+def test_batch_signature_and_canonical_mass_policy_flags(tmp_path, capsys):
+    content = tmp_path / "artifact.txt"
+    content.write_bytes(b"unsigned-artifact")
+    unsigned_bundle_path = tmp_path / "unsigned.bundle.json"
+    unsigned_bundle = build_ai_bundle(content_path=str(content), ai_claim="unsigned")
+    unsigned_bundle_path.write_text(json.dumps(unsigned_bundle), encoding="utf-8")
+
+    # Default batch accepts structurally valid unsigned bundle
+    b_default = build_epoch_batch(bundle_paths=[str(unsigned_bundle_path)])
+    assert b_default["leaf_count"] == 1
+
+    # Strict flags fail closed on unsigned bundle
+    with pytest.raises(ValueError, match="Bundle verification failed"):
+        build_epoch_batch(bundle_paths=[str(unsigned_bundle_path)], require_signatures=True)
+    with pytest.raises(ValueError, match="Bundle verification failed"):
+        build_epoch_batch(bundle_paths=[str(unsigned_bundle_path)], require_envelope_signature=True)
+
+    assert cli_main(["batch", "--bundle", str(unsigned_bundle_path), "--require-signatures"]) == 1
+    assert "FAIL batch:" in capsys.readouterr().err
+
+    # Signed bundle passes all strict flags
+    kp = generate_signing_keypair()
+    signed_bundle_path = tmp_path / "signed.bundle.json"
+    signed_bundle = build_ai_bundle(
+        content_path=str(content),
+        ai_claim="signed",
+        sign_privkey=bytes.fromhex(kp["privkey_hex"]),
+    )
+    signed_bundle_path.write_text(json.dumps(signed_bundle), encoding="utf-8")
+    batch_out = tmp_path / "strict_epoch.json"
+    assert cli_main([
+        "batch",
+        "--bundle", str(signed_bundle_path),
+        "--require-signatures",
+        "--require-envelope-signature",
+        "--require-canonical-mass",
+        "-o", str(batch_out),
+    ]) == 0
+    capsys.readouterr()
+    ok, errs = verify_epoch_batch(json.loads(batch_out.read_text(encoding="utf-8")))
+    assert ok is True and errs == []
+
+
+def test_human_receipt_includes_pubkey_xonly_and_key_type():
+    from veritas_lite.veritas_ai_receipt import build_receipt_markdown
+
+    kp = generate_signing_keypair()
+    bundle = build_ai_bundle(
+        content_bytes=b"receipt-data",
+        ai_claim="receipt claim",
+        sign_privkey=bytes.fromhex(kp["privkey_hex"]),
+    )
+    md = build_receipt_markdown(bundle, bundle_path="test.bundle.json")
+    assert kp["pubkey_xonly"] in md
+    assert "bip340-untweaked-xonly" in md
+
+
+def test_cli_invalid_hex_fails_closed_without_traceback(tmp_path, capsys):
+    content = tmp_path / "f.bin"
+    content.write_bytes(b"data")
+
+    assert cli_main(["bundle", "--content", str(content), "--privkey-hex", "zzzz", "--out", str(tmp_path / "b.json")]) == 1
+    assert "FAIL bundle:" in capsys.readouterr().err
+
+    assert cli_main([
+        "step",
+        "--hypothesis", "H",
+        "--falsifier", "F",
+        "--input-text", "in",
+        "--procedure-text", "proc",
+        "--output-text", "out",
+        "--privkey-hex", "not-hex",
+    ]) == 1
+    assert "FAIL step:" in capsys.readouterr().err
+
+    assert cli_main(["op-return", "0xZZZZ"]) == 1
+    assert "FAIL op-return:" in capsys.readouterr().err
+

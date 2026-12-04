@@ -38,11 +38,5 @@ jobs:
           tests/test_adversarial_v1_1.py
           tests/test_check_vectors.py
 
-      - name: Run full pytest suite
-        run: python -m pytest -v
-
-      - name: Run 30-second end-to-end proof demo
-        run: python examples/demo_30s.py
-
-      - name: Verify release hygiene and deterministic SHA256SUMS
-        run: python scripts/verify_release.py --output "${{ runner.temp }}/SHA256SUMS"
+      - name: Verify release hygiene, full suite, demo, and committed SHA256SUMS
+        run: python scripts/verify_release.py --check-only

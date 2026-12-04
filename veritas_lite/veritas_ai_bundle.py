@@ -146,7 +146,9 @@ def build_ai_bundle(
     """Construct a `veritas_ai_bundle_v1` dict with two-layer envelope binding (`veritas/bundle-sig/v1`)."""
     sha = content_sha256
     blake = content_blake2b
-    if content_path and os.path.isfile(content_path):
+    if content_path:
+        if not os.path.isfile(content_path):
+            raise FileNotFoundError(f"Content file not found: {content_path}")
         sha = sha or _sha256_file(content_path)
         blake = blake or _blake2b_file(content_path)
     elif content_bytes is not None:
@@ -256,6 +258,12 @@ def validate_ai_bundle_structure(bundle: Dict[str, Any]) -> List[str]:
         errs.append("content_sha256 is not a valid 64-char hex SHA-256")
     if "identity" not in bundle:
         errs.append("missing identity")
+    elif not isinstance(bundle.get("identity"), dict):
+        errs.append("identity must be a JSON object")
     if "seal" not in bundle:
         errs.append("missing seal")
+    elif not isinstance(bundle.get("seal"), dict):
+        errs.append("seal must be a JSON object")
+    if bundle.get("l1") is not None and not isinstance(bundle.get("l1"), dict):
+        errs.append("l1 must be a JSON object")
     return errs

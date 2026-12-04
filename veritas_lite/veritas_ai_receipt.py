@@ -61,7 +61,17 @@ def build_receipt_markdown(
         else:
             match_line = "MISMATCH — live content hash differs from bundle (audit trail FAIL)"
 
-    id_fields = _pick(identity, "name", "release", "release_id", "taproot_xonly", "org", "publisher")
+    id_fields = _pick(
+        identity,
+        "name",
+        "release",
+        "release_id",
+        "pubkey_xonly",
+        "key_type",
+        "taproot_xonly",
+        "org",
+        "publisher",
+    )
     if not id_fields and identity:
         id_fields = {k: v for k, v in identity.items() if v not in (None, "")}
     id_block = "\n".join(f"- **{k}:** `{_fmt(v)}`" for k, v in id_fields.items()) or "- _(no identity fields)_"

@@ -142,9 +142,14 @@ def verify_core_import_isolation(repo_root: Path) -> None:
 
 def run_pytest_and_demo(repo_root: Path) -> None:
     """Run full pytest suite (without cacheprovider) and 30-second demo script."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
     pytest_proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q"],
         cwd=str(repo_root),
+        env=env,
         check=False,
     )
     if pytest_proc.returncode != 0:
@@ -153,6 +158,7 @@ def run_pytest_and_demo(repo_root: Path) -> None:
     demo_proc = subprocess.run(
         [sys.executable, str(repo_root / "examples" / "demo_30s.py")],
         cwd=str(repo_root),
+        env=env,
         check=False,
     )
     if demo_proc.returncode != 0:
