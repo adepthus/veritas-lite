@@ -30,11 +30,15 @@ SKIP_DIR_NAMES = frozenset({
 
 
 def _validate_rel_path(rel: str) -> str:
-    """Reject empty paths, root escapes, and ASCII control characters (\\t, \\n, \\r, \\x00, etc.)."""
+    """Reject empty paths, backslashes, Windows drive prefixes, root escapes, and ASCII control chars."""
     if not isinstance(rel, str) or not rel:
         raise ValueError("Manifest relative path must be a non-empty string")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel):
         raise ValueError(f"Manifest relative path contains forbidden control character: {rel!r}")
+    if "\\" in rel:
+        raise ValueError(f"Manifest relative path must use POSIX '/' separators: {rel!r}")
+    if len(rel) >= 2 and rel[1] == ":" and rel[0].isalpha():
+        raise ValueError(f"Manifest relative path must not include a drive prefix: {rel!r}")
     if (
         rel == ".."
         or rel.startswith("../")
@@ -156,9 +160,24 @@ def write_manifest(manifest: Dict, out_path: str) -> str:
     return out_path
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
+
+
 def load_manifest(path: str) -> Dict:
     with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+        data = _strict_json_loads(f.read())
     if not isinstance(data, dict):
         raise ValueError("Manifest JSON must be an object")
     if "root_sha256" in data and data["root_sha256"] is not None:
@@ -177,14 +196,27 @@ def load_manifest(path: str) -> Dict:
 
 def compare_manifests(built: Dict, stored: Dict) -> List[str]:
     errs: List[str] = []
+    if not isinstance(stored, dict):
+        return ["stored manifest must be a JSON object"]
     if stored.get("schema") != SCHEMA:
         errs.append(f"schema != {SCHEMA}")
     if stored.get("root_sha256") != built.get("root_sha256"):
         errs.append(
             f"root_sha256 mismatch: tree={built.get('root_sha256')} file={stored.get('root_sha256')}"
         )
+    stored_files = stored.get("files")
+    if not isinstance(stored_files, list):
+        errs.append("stored manifest 'files' must be a list")
+        return errs
+    stored_fc = stored.get("file_count")
+    built_fc = built.get("file_count")
+    if type(stored_fc) is not int or stored_fc != built_fc:
+        errs.append(f"file_count mismatch: tree={built_fc} file={stored_fc!r}")
     got = [(x.get("path"), x.get("sha256")) for x in built.get("files") or []]
-    exp = [(x.get("path"), x.get("sha256")) for x in stored.get("files") or []]
+    exp = [
+        (x.get("path"), x.get("sha256")) if isinstance(x, dict) else (None, None)
+        for x in stored_files
+    ]
     if got != exp:
         errs.append(f"file list differs (tree={len(got)} file={len(exp)})")
     return errs

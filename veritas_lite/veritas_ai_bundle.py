@@ -43,7 +43,13 @@ def canonical_bundle_signing_bytes(bundle: Dict[str, Any]) -> bytes:
         verdicts bind cryptographically to `bundle_digest` (preventing claim-transplant attacks).
     """
     payload = {k: bundle.get(k) for k in AUTHOR_COMMITMENT_FIELDS}
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
     return (BUNDLE_SIG_SCHEME_V1 + "\n").encode("utf-8") + body
 
 

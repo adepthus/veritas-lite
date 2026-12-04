@@ -24,8 +24,14 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 from ..._file_lock import _sidecar_file_lock
 from ...agent_gate import PreExecutionGateError, VeritasToolGate, _canonical_json_bytes
-from ...timestamp_engine import MERKLE_LEAF_PREFIX, MERKLE_NODE_PREFIX, merkle_sha256
-from ...veritas_ai_verify import verify_bundle_dict
+from ...timestamp_engine import (
+    MERKLE_LEAF_PREFIX,
+    MERKLE_NODE_PREFIX,
+    compute_merkle_root,
+    merkle_inclusion_proof,
+    merkle_sha256,
+)
+from ...veritas_ai_verify import resolve_identity_pubkey, verify_bundle_dict
 from ...veritas_iteration_loop import (
     GENESIS_PARENT_HASH,
     IterationStep,
@@ -46,65 +52,10 @@ from .mesh_protocol import (
     create_tip_gossip,
     evaluate_quarantine_decision,
     verify_equivocation_proof,
+    verify_quarantine_vote,
     verify_tip_gossip,
 )
 from .signer_backend import BIP340SoftwareSigner, normalize_hex64
-
-
-def compute_merkle_root(leaves: Sequence[bytes]) -> bytes:
-    """Compute an RFC 6962 domain-separated SHA-256 Merkle root (`0x00` leaf / `0x01` node).
-
-    Promotes any unpaired odd node upward without duplication (no CVE-2012-2459 malleability).
-    Compatible 1:1 with `veritas_lite.timestamp_engine.merkle_sha256`.
-    """
-    if not leaves:
-        raise ValueError("Cannot compute Merkle root over empty leaf sequence")
-    level: List[bytes] = []
-    for raw in leaves:
-        if not isinstance(raw, (bytes, bytearray)):
-            raise TypeError("Merkle leaves must be bytes")
-        level.append(merkle_sha256(bytes(raw), []))
-
-    while len(level) > 1:
-        next_level: List[bytes] = []
-        for idx in range(0, len(level), 2):
-            if idx + 1 < len(level):
-                combined = hashlib.sha256(MERKLE_NODE_PREFIX + level[idx] + level[idx + 1]).digest()
-                next_level.append(combined)
-            else:
-                next_level.append(level[idx])
-        level = next_level
-    return level[0]
-
-
-def merkle_inclusion_proof(leaves: Sequence[bytes], index: int) -> List[Tuple[str, bytes]]:
-    """Build an inclusion proof for `leaves[index]` directly verifiable via `merkle_sha256(leaf, proof)`."""
-    if not leaves:
-        raise ValueError("Cannot build Merkle proof over empty leaf sequence")
-    if type(index) is not int or not (0 <= index < len(leaves)):
-        raise IndexError(f"Leaf index {index!r} out of range [0, {len(leaves)})")
-
-    level: List[bytes] = [merkle_sha256(bytes(raw), []) for raw in leaves]
-    pos = index
-    steps: List[Tuple[str, bytes]] = []
-    while len(level) > 1:
-        next_level: List[bytes] = []
-        for idx in range(0, len(level), 2):
-            if idx + 1 < len(level):
-                left, right = level[idx], level[idx + 1]
-                if pos == idx:
-                    steps.append(("right", right))
-                    pos = len(next_level)
-                elif pos == idx + 1:
-                    steps.append(("left", left))
-                    pos = len(next_level)
-                next_level.append(hashlib.sha256(MERKLE_NODE_PREFIX + left + right).digest())
-            else:
-                if pos == idx:
-                    pos = len(next_level)
-                next_level.append(level[idx])
-        level = next_level
-    return steps
 
 
 class TelemetryMerkleBatcher:
@@ -199,13 +150,17 @@ class RobotNodeSupervisor:
         self._lock = threading.RLock()
         self._observed_tips: Dict[Tuple[str, int], TipGossip] = {}
         self._quarantine_votes: List[QuarantineVote] = []
+        self._seen_vote_keys: Set[Tuple[str, str, str]] = set()
         self.telemetry = TelemetryMerkleBatcher()
 
         self.flight_recorder_path = os.path.join(self.work_dir, "flight_recorder.jsonl")
         self.peer_receipts_path = os.path.join(self.work_dir, "peer_receipts.jsonl")
+        self.observed_tips_path = os.path.join(self.work_dir, "observed_tips.jsonl")
         self.equivocation_proofs_path = os.path.join(self.work_dir, "equivocation_proofs.jsonl")
         self.quarantine_log_path = os.path.join(self.work_dir, "quarantine_log.jsonl")
         self.boot_manifest_path = os.path.join(self.work_dir, "boot_manifest.json")
+
+        self._load_persisted_state()
 
         self.gate = VeritasToolGate(
             self.flight_recorder_path,
@@ -213,6 +168,81 @@ class RobotNodeSupervisor:
             require_signed_precommit=True,
             policy_fn=self._mission_policy,
         )
+
+    def _vote_dedup_key(self, vote: QuarantineVote) -> Tuple[str, str, str]:
+        return (
+            vote.voter_pubkey.strip().lower(),
+            vote.target_pubkey.strip().lower(),
+            vote.evidence_sha256.strip().lower(),
+        )
+
+    def _register_valid_vote(self, vote: QuarantineVote) -> bool:
+        """Verify and deduplicate a QuarantineVote before storing it in memory."""
+        ok_v, _ = verify_quarantine_vote(vote, roster=self.fleet_roster)
+        if not ok_v:
+            return False
+        key = self._vote_dedup_key(vote)
+        if key in self._seen_vote_keys:
+            return False
+        self._seen_vote_keys.add(key)
+        self._quarantine_votes.append(vote)
+        return True
+
+    def _load_persisted_state(self) -> None:
+        """Rehydrate cryptographically verified peer tips and quarantine votes across restarts."""
+        if os.path.isfile(self.observed_tips_path):
+            try:
+                with open(self.observed_tips_path, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                            tip = TipGossip.from_dict(rec)
+                        except (ValueError, json.JSONDecodeError):
+                            continue
+                        ok_tip, _ = verify_tip_gossip(tip, roster=self.fleet_roster)
+                        if ok_tip:
+                            key = (tip.pubkey.strip().lower(), tip.step_index)
+                            self._observed_tips.setdefault(key, tip)
+            except OSError:
+                pass
+
+        if os.path.isfile(self.quarantine_log_path):
+            targets: Set[str] = set()
+            try:
+                with open(self.quarantine_log_path, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(rec, dict) and "voter_pubkey" in rec and "sig" in rec:
+                            try:
+                                vote = QuarantineVote.from_dict(rec)
+                            except ValueError:
+                                continue
+                            if self._register_valid_vote(vote):
+                                targets.add(vote.target_pubkey.strip().lower())
+            except OSError:
+                pass
+
+            for t_pub in sorted(targets):
+                decision = evaluate_quarantine_decision(
+                    self._quarantine_votes,
+                    self.fleet_roster,
+                    t_pub,
+                    expected_operator_pubkey=self.operator_pubkey,
+                )
+                if decision.quarantined:
+                    if t_pub == self.pubkey_hex:
+                        self.quarantined = True
+                    else:
+                        self.isolated_peers.add(t_pub)
 
     def _trigger_safe_stop(self, reason: str, evidence_hash: str) -> None:
         if self.on_safe_stop is not None:
@@ -305,7 +335,14 @@ class RobotNodeSupervisor:
 
             ident = boot_bundle.get("identity") if isinstance(boot_bundle.get("identity"), dict) else {}
             sigs = boot_bundle.get("signatures") if isinstance(boot_bundle.get("signatures"), dict) else {}
-            ident_pub = str(ident.get("taproot_xonly") or "").strip().lower()
+            ident_pub_opt, ident_errs = resolve_identity_pubkey(ident)
+            if ident_errs or not ident_pub_opt:
+                _halt(
+                    "BOOT_SIGNER_NOT_OPERATOR",
+                    f"boot bundle identity invalid: {'; '.join(ident_errs) or 'missing pubkey'}",
+                    "invalid_identity",
+                )
+            ident_pub = ident_pub_opt.strip().lower()
             sig_pub = str(sigs.get("pubkey") or ident_pub).strip().lower()
             if ident_pub != self.operator_pubkey or sig_pub != self.operator_pubkey:
                 _halt(
@@ -411,11 +448,13 @@ class RobotNodeSupervisor:
                     reason="EQUIVOCATION",
                     evidence_sha256=proof.digest_sha256(),
                 )
-                self._quarantine_votes.append(vote)
-                _append_jsonl_locked(self.quarantine_log_path, vote.to_dict())
+                if self._register_valid_vote(vote):
+                    _append_jsonl_locked(self.quarantine_log_path, vote.to_dict())
                 return None, proof, vote
 
-            self._observed_tips[key] = tip
+            if key not in self._observed_tips:
+                self._observed_tips[key] = tip
+                _append_jsonl_locked(self.observed_tips_path, tip.to_dict())
             _, local_tip = self.latest_tip()
             receipt = create_peer_witness_receipt(
                 self.signer,
@@ -459,8 +498,8 @@ class RobotNodeSupervisor:
             t_pub = normalize_hex64(resolved_target, "target_pubkey")
 
             for v in votes:
-                if isinstance(v, QuarantineVote):
-                    self._quarantine_votes.append(v)
+                if isinstance(v, QuarantineVote) and self._register_valid_vote(v):
+                    _append_jsonl_locked(self.quarantine_log_path, v.to_dict())
 
             decision = evaluate_quarantine_decision(
                 self._quarantine_votes,

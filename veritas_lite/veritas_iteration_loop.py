@@ -125,6 +125,10 @@ class IterationStep:
         sig_scheme = rec.get("sig_scheme")
         if sig_scheme is not None and not isinstance(sig_scheme, str):
             raise IterationLoopError("Record sig_scheme must be a string when present")
+        for opt_str_field in ("challenge_ref", "recorded_at", "signer_pubkey", "schnorr_signature"):
+            val = rec.get(opt_str_field)
+            if val is not None and not isinstance(val, str):
+                raise IterationLoopError(f"Record {opt_str_field} must be a string when present")
         return cls(
             index=idx,
             parent_rolling_hash=str(rec.get("parent_rolling_hash") or ""),
@@ -389,15 +393,17 @@ def verify_chain(
             return False
         if (step.sig_scheme is not None or step.signer_pubkey) and not has_sig:
             return False
-        if require_signatures and not has_sig:
+        if (require_signatures or exp_pk) and not has_sig:
             return False
         if has_sig:
-            pub = (step.signer_pubkey or "").strip().lower()
+            if not isinstance(step.signer_pubkey, str) or not isinstance(step.schnorr_signature, str):
+                return False
+            pub = step.signer_pubkey.strip().lower()
             if exp_pk and pub != exp_pk:
                 return False
             try:
                 pub_bytes = bytes.fromhex(pub)
-                sig_bytes = bytes.fromhex(str(step.schnorr_signature))
+                sig_bytes = bytes.fromhex(step.schnorr_signature.strip())
                 if len(pub_bytes) != 32 or len(sig_bytes) != 64:
                     return False
                 if step.sig_scheme == STEP_SIG_SCHEME_V1:
@@ -419,8 +425,6 @@ def verify_chain(
                     return False
             except Exception:
                 return False
-        elif exp_pk and require_signatures:
-            return False
 
         previous_hash = stored
     return True

@@ -111,13 +111,14 @@ def _raw_xonly(pubkey):
     if isinstance(pubkey, (bytes, bytearray)):
         if len(pubkey) == 32:
             return bytes(pubkey)
-        if len(pubkey) == 33:
+        if len(pubkey) == 33 and pubkey[0] in (0x02, 0x03):
             return bytes(pubkey[1:])
+        return None
     elif hasattr(pubkey, "xonly"):
         return bytes(pubkey.xonly())
     elif hasattr(pubkey, "sec"):
         sec = pubkey.sec()
-        if len(sec) == 33:
+        if len(sec) == 33 and sec[0] in (0x02, 0x03):
             return bytes(sec[1:])
     return None
 
@@ -125,24 +126,19 @@ def _raw_xonly(pubkey):
 def _verify_digest32(pubkey, digest: bytes, signature: bytes, context: str) -> bool:
     signature = assert_schnorr_signature(signature, context=context)
     raw_pub = _raw_xonly(pubkey)
-    if _RUST_CORE_AVAILABLE and _vc is not None and hasattr(_vc, "py_verify_schnorr") and raw_pub is not None:
+    if raw_pub is None:
+        return False
+    if _RUST_CORE_AVAILABLE and _vc is not None and hasattr(_vc, "py_verify_schnorr"):
         try:
             return bool(_vc.py_verify_schnorr(raw_pub, digest, signature))
         except (ImportError, NotImplementedError) as exc:
             _LOG.debug("Optional veritas_core.py_verify_schnorr unavailable, falling back to embit: %s", exc)
     from embit import ec
 
-    if isinstance(pubkey, ec.PublicKey):
-        pub = pubkey
-    elif isinstance(pubkey, (bytes, bytearray)):
-        pub = ec.PublicKey.from_xonly(bytes(pubkey) if len(pubkey) == 32 else bytes(pubkey)[1:])
-    else:
-        pub = pubkey
     try:
-        xonly = pub.xonly() if hasattr(pub, "xonly") else bytes(pub)
-        pub_obj = pub if hasattr(pub, "schnorr_verify") else ec.PublicKey.from_xonly(xonly)
+        pub = pubkey if isinstance(pubkey, ec.PublicKey) else ec.PublicKey.from_xonly(raw_pub)
         sig_obj = ec.SchnorrSig.parse(signature)
-        return bool(pub_obj.schnorr_verify(sig_obj, digest))
+        return bool(pub.schnorr_verify(sig_obj, digest))
     except Exception:
         return False
 

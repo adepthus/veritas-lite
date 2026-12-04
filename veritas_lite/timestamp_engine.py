@@ -182,6 +182,8 @@ def _extract_from_content_info(tlv: _DERTLV) -> Optional[str]:
         return None
     if sd_items[-1].tag != 0x31:  # signerInfos SET
         return None
+    if not _der_parse_children(sd_items[-1], 0x31):  # RFC 5652/3161 requires >= 1 SignerInfo
+        return None
     # Optional [0] certificates and [1] crls between encapContentInfo and signerInfos
     optional_order = (0xA0, 0xA1)
     opt_idx = 0
@@ -578,6 +580,9 @@ def verify_epoch_batch(
         raw_proof = item.get("proof")
         if not isinstance(raw_proof, list):
             errs.append(f"leaves[{idx}].proof must be a list")
+            continue
+        if len(raw_proof) > 64:
+            errs.append(f"leaves[{idx}].proof exceeds maximum depth 64 ({len(raw_proof)})")
             continue
 
         steps: List[Tuple[str, bytes]] = []

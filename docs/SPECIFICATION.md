@@ -1,7 +1,7 @@
 # Veritas Lite Specification v1.1 (`CC-BY-4.0`)
 
 **License:** Creative Commons Attribution 4.0 International (`CC-BY-4.0`)  
-**Implementation:** `veritas-lite` v1.1.1 (Apache-2.0)
+**Implementation:** `veritas-lite` v1.1.2 (Apache-2.0)
 
 ---
 
@@ -56,8 +56,8 @@ An append-only causal chain of agent steps (`IterationStep`) persisted as file-l
 - **`veritas_manifest_v1`:** Walks regular non-symlink files (excluding `.git`, `.venv`, `__pycache__`, `node_modules`, `.pytest_cache`, `*.pyc`; note that `dist/` **is included** so release/model artifacts in `dist/` are covered), rejects ASCII control characters (`\t`, `\n`, `\r`, `\x00`, `< 0x20`, `0x7F`) and root escapes with `ValueError`, sorts relative POSIX paths lexicographically, hashes each file with SHA-256, and computes `root_sha256 = SHA-256("path\tsha256\n"...)` independently of JSON formatting.
 - **`veritas_ai_bundle_v1`:** Seals `content_sha256`, `content_blake2b`, `identity`, `seal`, `l1`, `l2`, canonical `epistemic_mass`, `signatures`, and optional `ai_claim`.
   - **Two-Layer Envelope Binding (`veritas/bundle-sig/v1`, default in `v1.1`):**
-    1. **Layer 1 (Author Commitment):** BIP-340 Schnorr signs `"veritas/bundle-sig/v1\n"` + canonical compact sorted UTF-8 JSON of the immutable author fields `{schema, created_at, content_sha256, content_blake2b, content_name, identity, seal, ai_claim}` and defines `bundle_digest = SHA-256(...)`.
-    2. **Layer 2 (Post-Signing External State):** `l1`, `l2`, and `epistemic_mass` evolve independently alongside the author's signature (confirmation depth growth and later external settlements never break the author's signature), while external settlements bind to `bundle_digest` and `m_irreversibility.score` is deterministically recomputed.
+    1. **Layer 1 (Author Commitment):** BIP-340 Schnorr signs `"veritas/bundle-sig/v1\n"` + canonical compact sorted UTF-8 JSON of the immutable author fields `{schema, created_at, content_sha256, content_blake2b, content_name, identity, seal, ai_claim}` and defines `bundle_digest = SHA-256(...)`. Note: the optional `extra` dictionary is **intentionally outside** `AUTHOR_COMMITMENT_FIELDS` (mutable convenience metadata); any security-critical metadata MUST be placed inside the hashed content/manifest (e.g., `mission_meta.json` in `robot_mesh`) or `ai_claim`.
+    2. **Layer 2 (Post-Signing External State):** `l1`, `l2`, and `epistemic_mass` evolve independently alongside the author's signature (confirmation depth growth and later external settlements never break the author's signature), while external settlements bind to `bundle_digest` and `m_irreversibility.score` is deterministically recomputed (and finite). When `seal.hash_a` is present on a content-bound seal (`height_a == 0`, no `hash_b`), it MUST equal `content_sha256`.
     Legacy unsigned-scheme signatures over `content_sha256` emit an explicit warning and fail closed under `--require-envelope-signature`.
 - **`CHECK-V1` Profile (`veritas_check.py`):** Offline zero-network auditor outputting `OK\n` (exit 0) or `FAIL\n` (exit 1) plus one machine-readable stderr reason token (`SCHEMA`, `SCALAR_TRUTH`, `LEGACY_NONCANONICAL`, `SELF_CERTIFIED`, `SCORE_MISMATCH`, `HASH_MISMATCH`, `SEAL`, `SIGNATURE`, `USAGE`). Legacy `--legacy-pl-check` outputs `zgodne\n` / `niezgodne\n`.
 

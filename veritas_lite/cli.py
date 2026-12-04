@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Unified headless CLI for `veritas-lite` v1.1.1.
+"""Unified headless CLI for `veritas-lite` v1.1.2.
 
 License: Apache-2.0 (see LICENSE and NOTICE).
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import sys
 
 from . import __version__
@@ -178,6 +179,9 @@ def _cmd_op_return(args) -> int:
         return 2
 
     if args.epoch_root is not None:
+        if getattr(args, "hex", False) or getattr(args, "utf8", False):
+            print("FAIL op-return: --hex/--utf8 cannot be combined with --epoch-root", file=sys.stderr)
+            return 2
         try:
             script = build_epoch_op_return_script(args.epoch_root, dual_combiner=bool(args.dual_combiner))
         except (ValueError, TypeError) as exc:
@@ -192,7 +196,12 @@ def _cmd_op_return(args) -> int:
 
     raw = args.payload
     try:
-        if raw.startswith("0x"):
+        if getattr(args, "hex", False):
+            hex_text = raw[2:] if raw.startswith("0x") else raw
+            payload = bytes.fromhex(hex_text)
+        elif getattr(args, "utf8", False):
+            payload = raw.encode("utf-8")
+        elif raw.startswith("0x"):
             payload = bytes.fromhex(raw[2:])
         elif len(raw) % 2 == 0 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
             payload = bytes.fromhex(raw)
@@ -227,18 +236,31 @@ def _cmd_keygen(args) -> int:
         return 1
 
     if args.out:
-        parent = os.path.dirname(os.path.abspath(args.out))
+        out_abs = os.path.abspath(args.out)
+        parent = os.path.dirname(out_abs)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(args.out, flags, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(key_doc, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+        tmp_path = os.path.join(parent or ".", f".{os.path.basename(out_abs)}.{secrets.token_hex(8)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         try:
-            os.chmod(args.out, 0o600)
-        except OSError:
-            pass
+            fd = os.open(tmp_path, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(key_doc, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, out_abs)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
         public_view = {k: v for k, v in key_doc.items() if k != "privkey_hex"}
         public_view["out"] = args.out
         if args.json:
@@ -417,6 +439,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     opreturn = sub.add_parser("op-return", help="Build canonical Bitcoin Mainnet OP_RETURN script (<= 80 B or 37 B VRT1)")
     opreturn.add_argument("payload", nargs="?", default=None, help="Raw UTF-8 or hex payload (mutually exclusive with --epoch-root)")
+    op_enc = opreturn.add_mutually_exclusive_group()
+    op_enc.add_argument("--hex", action="store_true", help="Force interpreting positional payload as hexadecimal bytes")
+    op_enc.add_argument("--utf8", action="store_true", help="Force interpreting positional payload as UTF-8 text")
     opreturn.add_argument("--epoch-root", default=None, help="32-byte (64-hex) epoch Merkle root for 37 B VRT1 OP_RETURN")
     opreturn.add_argument("--dual-combiner", action="store_true", help="Set VRT1 flag 0x02 (SHA-256 + BLAKE2b dual combiner)")
     opreturn.set_defaults(func=_cmd_op_return)

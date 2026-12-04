@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -196,7 +197,7 @@ def _mass(doc: Doc) -> Reason:
         if type(val) is not int or val < 0:
             return "SCHEMA"
     score = irrev.get("score")
-    if isinstance(score, bool) or not isinstance(score, (int, float)) or score < 0:
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)) or score < 0:
         return "SCHEMA"
     state = str(verif.get("state") or "").strip().upper()
     if state not in _V_STATES:
@@ -347,6 +348,8 @@ def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
     """Return (True, None) on pass or (False, reason_token) on fail."""
     if not isinstance(doc, dict):
         return False, "SCHEMA"
+    if doc.get("identity") is not None and not isinstance(doc.get("identity"), dict):
+        return False, "SCHEMA"
     reason = _identify(doc)
     if reason:
         return False, reason
@@ -371,12 +374,27 @@ def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
     return True, None
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant forbidden: {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
+
+
 def check_file(path: str) -> Tuple[bool, Optional[str]]:
     if not os.path.isfile(path):
         return False, "USAGE"
     try:
         with open(path, "r", encoding="utf-8") as f:
-            doc = json.load(f)
+            doc = _strict_json_loads(f.read())
     except Exception:
         return False, "SCHEMA"
     return check_document(doc)

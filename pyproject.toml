@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veritas-lite"
-version = "1.1.1"
+version = "1.1.2"
 description = "Headless cryptographic provenance, anti-branching agent flight recorder, and fail-closed integrity verification."
 readme = "README.md"
 license = {text = "Apache-2.0"}

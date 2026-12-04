@@ -2,9 +2,29 @@
 
 All notable engineering changes to `veritas-lite` are documented in this file.
 
+## [1.1.2] - 2026-12-04
+
+Deep-audit fail-closed security hardening patch. Package version `1.1.2` preserves the frozen `veritas-lite>=1.1.0,<2.0.0` public API contract.
+
+### Security & Fail-Closed Hardening
+- **`expected_pubkey` Pinning Fail-Closed (P0):** `verify_chain` / `verify_chain_jsonl` (`veritas_iteration_loop.py`) and `VeritasAuditTrail.verify_audit_chain` (`audit_trail.py`) now fail closed whenever `expected_pubkey` is supplied and any step/entry lacks a valid BIP-340 signature — eliminating unsigned/stripped-chain bypass when `require_signatures=False`.
+- **Strict JSON & Finite-Float Enforcement:** Rejected `NaN` / `Infinity` and duplicate JSON object keys in CLI/file loaders (`veritas_ai_verify.py`, `veritas_check.py`, `veritas_manifest.py`), added `allow_nan=False` to `canonical_bundle_signing_bytes` for strict Rust `serde_json` parity, and enforced finite JSON-number `m_irreversibility.score` even for unknown `params_version`.
+- **Bundle, Manifest, Crypto & ASN.1 Hardening:**
+  - Enforced `seal.hash_a == content_sha256` on content-bound seals (`height_a == 0`, no `hash_b`) in `veritas_ai_verify.py` (preserving block-anchored notary seals).
+  - Rejected non-object `identity` in `veritas_check.check_document` (`SCHEMA`) and non-string signature fields in `IterationStep.from_record`.
+  - Verified `stored["file_count"] == built["file_count"]` in `compare_manifests` and rejected backslash / Windows drive-letter relative paths (`C:foo`) in `_validate_rel_path`.
+  - Required valid compressed SEC prefix (`0x02`/`0x03`) for 33-byte pubkeys in `crypto_core._raw_xonly`.
+  - Enforced non-empty `signerInfos` SET in RFC 3161 `SignedData` parsing and bounded `verify_epoch_batch` Merkle proof depth to `<= 64`.
+- **CLI Hardening:** Upgraded `veritas-lite keygen --out` to true atomic temp-file write (`O_CREAT|O_EXCL`, `0o600`, `fsync`, `os.replace`) and added mutually exclusive `--hex` / `--utf8` flags to `veritas-lite op-return` for unambiguous encoding.
+- **Robot Mesh Hardening (`extensions/robot_mesh`):**
+  - Persisted and rehydrated cryptographically verified peer `TipGossip` (`observed_tips.jsonl`) and `QuarantineVote` quorum state across process restarts; validated and deduplicated quarantine votes before RAM storage.
+  - Migrated `verify_and_arm` and `_extract_bundle_author_pubkeys` to `resolve_identity_pubkey` (supports canonical `pubkey_xonly` and rejects alias mismatch).
+  - Bound mission security metadata (`mission_meta.json`) inside `artifacts/` before `build_manifest` so it is covered by `content_sha256` and Layer 1 signatures.
+  - Enforced `equivocation_proof.target_pubkey` matches bundle author in `attach_equivocation_challenge`, upgraded `anchor_fleet_epoch_merkle` to full `verify_bundle_dict(..., require_signature=True, require_envelope_signature=True, require_canonical_mass=True)`, and deduplicated RFC 6962 Merkle helpers from `timestamp_engine`.
+
 ## [1.1.1] - 2026-12-04
 
-Beta. Package version stays `1.1.1` (not `1.2.0`). Desktop pin `veritas-lite>=1.1.0,<2.0.0` still matches.
+Package version `1.1.1` (not `1.2.0`). Desktop pin `veritas-lite>=1.1.0,<2.0.0` still matches.
 
 ### Architecture & Release Hardening
 - **Modular Engine Decomposition (`_engine/`):** Split `veritas_lite/veritas_engine.py` into focused internal `_engine/` submodules while keeping `veritas_lite.veritas_engine` and `veritas_lite/__init__.py` as stable facades with frozen public exports and callable parameter shapes.
@@ -13,8 +33,8 @@ Beta. Package version stays `1.1.1` (not `1.2.0`). Desktop pin `veritas-lite>=1.
 - **CI/CD Hardening (GitHub Actions & GitLab CI):** Updated `.github/workflows/ci.yml` (tag triggers `v*`, explicit core/red-team/vector test suites, and `verify_release.py --check-only` against committed `SHA256SUMS`), added `.gitlab-ci.yml` (Python 3.10–3.13 matrix, release verification, and supply-chain tamper gate), and hardened `.github/workflows/veritas-integrity-gate.yml` (script/workflow path triggers, `v*` tags, and negative fail-closed smoke test on 1-byte tampered `manifest.json`).
 
 ### Cryptographic Hardening, Epoch Batching & Contracts
-- **Epoch Merkle Batching & `37 B` `VRT1` `OP_RETURN`:** Added RFC 6962 SHA-256 Merkle batching (`build_epoch_batch`, `verify_epoch_batch`) and canonical `37 B` `VRT1` `OP_RETURN` script construction (`build_epoch_op_return_script`, supporting `0x01` SHA-256 Merkle root and `0x02` `32 B` dual-hash combiner), exposed via `veritas-lite batch` (including `--require-signatures`, `--require-envelope-signature`, `--require-canonical-mass`), `veritas-lite verify-batch`, and `veritas-lite op-return --epoch-root`. `verify_epoch_batch` strictly enforces `merkle_spec == "rfc6962-sha256-v1"` and `VRT1` flag `0x01` for full Rust parity.
-- **Fail-Closed Bundle & CLI Hardening:** `build_ai_bundle` now raises `FileNotFoundError` when `content_path` does not exist instead of writing an unsigned empty-hash bundle; `validate_ai_bundle_structure` and `verify_bundle_dict` fail closed on non-object `identity`, `seal`, or `l1` fields; CLI subcommands (`step`, `bundle`, `op-return`, `keygen`) handle invalid hex/missing files cleanly without tracebacks and write `keygen --out` files atomically with `0o600` permissions on POSIX; Human Receipts (`veritas_ai_receipt.py`) include canonical `pubkey_xonly` and `key_type`.
+- **Epoch Merkle Batching & `37 B` `VRT1` `OP_RETURN`:** Added RFC 6962 SHA-256 Merkle batching (`build_epoch_batch`, `verify_epoch_batch`) and canonical `37 B` `VRT1` `OP_RETURN` script construction (`build_epoch_op_return_script`, supporting `0x01` SHA-256 Merkle root and `0x02` `32 B` dual-hash combiner), exposed via `veritas-lite batch` (including `--require-signatures`, `--require-envelope-signature`, `--require-canonical-mass`), `veritas-lite verify-batch`, and `veritas-lite op-return --epoch-root`. `verify_epoch_batch` strictly enforces `merkle_spec == "rfc6962-sha256-0x00-0x01"` and `VRT1` flag `0x01` for full Rust parity.
+- **Fail-Closed Bundle & CLI Hardening:** `build_ai_bundle` now raises `FileNotFoundError` when `content_path` does not exist instead of writing an unsigned empty-hash bundle; `validate_ai_bundle_structure` and `verify_bundle_dict` fail closed on non-object `identity`, `seal`, or `l1` fields; CLI subcommands (`step`, `bundle`, `op-return`, `keygen`) handle invalid hex/missing files cleanly without tracebacks and write `keygen --out` files with `0o600` permissions on POSIX; Human Receipts (`veritas_ai_receipt.py`) include canonical `pubkey_xonly` and `key_type`.
 - **Key Domain Separation (`m/8374'` vs `m/86'`):** Added `veritas-lite keygen` (`generate_signing_keypair`, `derive_veritas_signing_key` at `m/8374'/0'/<account>'/<role>/<index>`, `key_type="bip340-untweaked-xonly"`), keeping `m/86'` Taproot tweaked keys strictly separated for on-chain fidelity bond UTXOs.
 - **Identity Alias Guard:** Enforced fail-closed validation in `resolve_identity_pubkey` when legacy `taproot_xonly` and `pubkey_xonly` conflict or when `key_type` is not `bip340-untweaked-xonly`.
 - **Contract & Regression Coverage:** Added `tests/test_public_api_contract.py` (freezing `__all__`, parameter shapes, and desktop bridge imports) and `tests/test_redteam_crypto_and_epoch.py`.

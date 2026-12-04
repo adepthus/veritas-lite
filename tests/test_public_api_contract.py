@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Frozen public surface of veritas-lite 1.1.1 and the symbols the desktop bridge imports.
+"""Frozen public surface of veritas-lite 1.1.2 and the symbols the desktop bridge imports.
 
 Parameter shape is kind:name:r|d (required or defaulted). Default values are not frozen,
 so a repr change cannot silently rewrite the contract. Renaming, reordering, or dropping
@@ -16,7 +16,7 @@ import veritas_lite
 
 ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = ROOT.parent / "veritas-notary-desktop"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 PUBLIC_ALL = (
     '__version__',

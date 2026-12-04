@@ -230,7 +230,7 @@ class VeritasAuditTrail:
                 raise AuditTrailError(
                     f"Line {lineno}: signed metadata present without BIP-340 signature"
                 )
-            if require_signatures and not has_sig:
+            if (require_signatures or exp_pk) and not has_sig:
                 raise AuditTrailError(
                     f"Line {lineno}: missing required BIP-340 signature"
                 )
@@ -433,7 +433,7 @@ class VeritasAuditTrail:
                 return AuditIntegrityResult(
                     False, verified, f"Line {lineno}: signed metadata present without BIP-340 signature", entries_status
                 )
-            if require_signatures and not has_sig:
+            if (require_signatures or exp_pk) and not has_sig:
                 return AuditIntegrityResult(
                     False, verified, f"Line {lineno}: missing required BIP-340 signature", entries_status
                 )

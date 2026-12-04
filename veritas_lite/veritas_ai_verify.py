@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -221,18 +222,19 @@ def validate_epistemic_mass_section(
             missing_irrev = True
 
     score_valid = True
-    try:
-        raw_score = irrev.get("score", 0.0)
-        if isinstance(raw_score, bool):
-            raise TypeError("bool is not a valid score")
-        score = float(raw_score)
-        if score < 0:
-            errs.append("epistemic_mass.m_irreversibility.score must be >= 0")
-            score_valid = False
-    except (TypeError, ValueError):
+    raw_score = irrev.get("score", 0.0)
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
         errs.append("epistemic_mass.m_irreversibility.score is not a number")
         score = 0.0
         score_valid = False
+    else:
+        score = float(raw_score)
+        if not math.isfinite(score):
+            errs.append("epistemic_mass.m_irreversibility.score must be finite")
+            score_valid = False
+        elif score < 0:
+            errs.append("epistemic_mass.m_irreversibility.score must be >= 0")
+            score_valid = False
 
     # Deterministically recompute M_irreversibility.score when params_version is known
     if score_valid and not missing_irrev:
@@ -491,6 +493,18 @@ def verify_bundle_dict(
     seal = seal_raw if isinstance(seal_raw, dict) else {}
     if seal_raw is not None and not isinstance(seal_raw, dict):
         errs.append("seal must be a JSON object")
+    raw_hash_a = seal.get("hash_a")
+    raw_height_a = seal.get("height_a")
+    raw_hash_b = str(seal.get("hash_b") or "").strip()
+    is_block_anchored_seal = bool(raw_hash_b) or (
+        not isinstance(raw_height_a, bool)
+        and isinstance(raw_height_a, int)
+        and raw_height_a > 0
+    )
+    if raw_hash_a is not None and str(raw_hash_a).strip() and not is_block_anchored_seal:
+        norm_hash_a = str(raw_hash_a).strip().lower()
+        if norm_hash_a != c_sha:
+            errs.append(f"seal.hash_a mismatch: seal={norm_hash_a} bundle={c_sha}")
     sid = str(seal.get("seal_id") or "")
     if sid:
         try:
@@ -601,6 +615,21 @@ def verify_bundle_dict(
     return errs, notes
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant forbidden: {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="Fail-closed verifier for veritas_ai_bundle_v1 (hashes, seal_id, Schnorr, M_E)."
@@ -618,7 +647,7 @@ def main(argv=None) -> int:
 
     try:
         with open(args.bundle, "r", encoding="utf-8") as f:
-            bundle = json.load(f)
+            bundle = _strict_json_loads(f.read())
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print("FAIL", args.bundle)
         print(" -", f"cannot load bundle JSON: {exc}")

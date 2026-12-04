@@ -36,6 +36,7 @@ from ...veritas_ai_bundle import (
     validate_ai_bundle_structure,
     write_ai_bundle,
 )
+from ...veritas_ai_verify import resolve_identity_pubkey, verify_bundle_dict
 from ...veritas_engine import (
     VerifiabilityState,
     build_op_return_script,
@@ -62,9 +63,9 @@ def _extract_bundle_author_pubkeys(bundle: Mapping[str, Any]) -> Set[str]:
     pks: Set[str] = set()
     ident = bundle.get("identity")
     if isinstance(ident, Mapping):
-        pk = str(ident.get("taproot_xonly") or "").strip().lower()
-        if len(pk) == 64:
-            pks.add(pk)
+        pk_opt, ident_errs = resolve_identity_pubkey(ident)
+        if not ident_errs and pk_opt and len(pk_opt) == 64:
+            pks.add(pk_opt.lower())
     sigs = bundle.get("signatures")
     if isinstance(sigs, Mapping):
         pk = str(sigs.get("pubkey") or "").strip().lower()
@@ -152,6 +153,21 @@ def export_mission_bundle(
         receipts_count = _count_jsonl_lines(supervisor.peer_receipts_path)
         equiv_count = _count_jsonl_lines(supervisor.equivocation_proofs_path)
 
+        # 2b. Seal mission security metadata inside artifacts_dir so it is cryptographically
+        # bound into veritas_manifest_v1 and content_sha256 (Layer 1 signed commitment).
+        signed_mission_meta: Dict[str, Any] = {
+            "robot_id": supervisor.robot_id,
+            "fleet_id": str(supervisor.fleet_roster.get("fleet_id") or ""),
+            "flight_steps": step_count,
+            "peer_receipts_count": receipts_count,
+            "equivocation_proofs_count": equiv_count,
+            "quarantined": bool(supervisor.quarantined),
+            "functional_safety_boundary": "cyber_trust_only_layer0_estop_external",
+        }
+        with open(os.path.join(artifacts_dir, "mission_meta.json"), "w", encoding="utf-8") as f:
+            json.dump(signed_mission_meta, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write("\n")
+
         # 3. Freeze epoch artifacts directory via veritas_manifest_v1
         manifest = build_manifest(artifacts_dir)
         manifest_path = os.path.join(out_abs, "mission_manifest.json")
@@ -159,18 +175,13 @@ def export_mission_bundle(
 
         # 4. Build canonical two-layer signed veritas_ai_bundle_v1 (strictly UNVERIFIED)
         extra_meta: Dict[str, Any] = {
-            "robot_id": supervisor.robot_id,
-            "fleet_id": str(supervisor.fleet_roster.get("fleet_id") or ""),
+            **signed_mission_meta,
             "mission_manifest_root_sha256": manifest["root_sha256"],
-            "flight_steps": step_count,
-            "peer_receipts_count": receipts_count,
-            "equivocation_proofs_count": equiv_count,
-            "quarantined": bool(supervisor.quarantined),
-            "functional_safety_boundary": "cyber_trust_only_layer0_estop_external",
         }
         claim_text = ai_claim or (
             f"Veritas Robot Mesh mission epoch for {supervisor.robot_id} "
-            f"({step_count} flight steps, {receipts_count} peer receipts)"
+            f"({step_count} flight steps, {receipts_count} peer receipts, "
+            f"equivocations={equiv_count}, quarantined={bool(supervisor.quarantined)})"
         )
         bundle = build_ai_bundle(
             content_path=manifest_path,
@@ -214,6 +225,11 @@ def attach_equivocation_challenge(
         raise ValueError("Cannot attach CHALLENGED to an anonymous bundle without author pubkey")
     if chal_pub in author_pks:
         raise ValueError("Anti-Self-Certification violation: challenger cannot be the bundle author")
+    target_pk = equivocation_proof.target_pubkey.strip().lower()
+    if target_pk not in author_pks:
+        raise ValueError(
+            "Equivocation target mismatch: proof target_pubkey does not match bundle author"
+        )
 
     b_digest = compute_bundle_digest(updated)
     proof_hash = equivocation_proof.digest_sha256()
@@ -346,9 +362,14 @@ def anchor_fleet_epoch_merkle(
     for path in bundle_paths:
         with open(path, "r", encoding="utf-8") as f:
             bundle = json.load(f)
-        errs = validate_ai_bundle_structure(bundle)
+        errs, _notes = verify_bundle_dict(
+            bundle,
+            require_signature=True,
+            require_envelope_signature=True,
+            require_canonical_mass=True,
+        )
         if errs:
-            raise ValueError(f"Invalid bundle at {path!r}: {'; '.join(errs)}")
+            raise ValueError(f"Bundle verification failed at {path!r}: {'; '.join(errs)}")
         digests.append(compute_bundle_digest(bundle))
 
     root_bytes = compute_merkle_root([bytes.fromhex(d) for d in digests])
