@@ -1,29 +1,47 @@
 # Veritas Lite (`veritas-lite` v1.1.3)
 
-> **Truth for AI, not AI as truth.**  
-> A lightweight, serverless, CA-free cryptographic black box for AI agents and autonomous systems — built from proven primitives (`SHA-256`, `BIP-340`, `RFC 6962`, `OTS`), combining pre-execution gating before side effects with a strict separation between commitment irreversibility and claim truthfulness.  
-> *(PL: „Lekka, bezserwerowa i bez-CA czarna skrzynka kryptograficzna dla agentów AI i systemów autonomicznych — zbudowana ze sprawdzonych prymitywów (SHA-256, BIP-340, RFC 6962, OTS), która łączy bramkowanie przed skutkiem ubocznym z twardym rozdziałem nieodwracalności zapisu od prawdziwości twierdzenia.”)*  
-> **Think `age` or `minisign` for AI provenance:** a small, auditable Trusted Computing Base (TCB) with zero CA, zero OIDC, and zero cloud dependency — paired with a **Pre-Execution Tool Gate (`VeritasToolGate`)**, append-only **Agent Flight Recorder**, and cryptographic **Anti-Self-Certification**.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Release: v1.1.3](https://img.shields.io/badge/Release-v1.1.3-brightgreen.svg)](CHANGELOG.md)
+[![Runtime Deps: embit only](https://img.shields.io/badge/Dependencies-embit%20only-informational.svg)](pyproject.toml)
 
-`veritas-lite` is a minimal, zero-GUI cryptographic provenance toolkit and fail-closed integrity verifier (`embit` is the sole runtime dependency).  
-License: **Apache-2.0** (code; see [LICENSE](LICENSE) and [NOTICE](NOTICE)) · **CC-BY-4.0** (specifications under `docs/`).
+**Minimal, serverless, CA-free cryptographic provenance engine and fail-closed integrity verifier for AI agents, datasets, and autonomous pipelines.**  
+Built from proven primitives (`SHA-256`, `BLAKE2b-256`, `BIP-340` Schnorr, `RFC 6962` Merkle, OpenTimestamps) to mitigate silent log tampering, post-hoc backdating, and X.509/OIDC cloud TSA lock-in — with **zero GUI, zero network requirement for verification, and zero telemetry**.
 
-The installable core is `veritas_lite` without `extensions/`. `veritas_lite/extensions/robot_mesh` is an optional mission harness. It is not imported by the core, and it is not the Safety PLC.
+> **Think `age` or `minisign` for AI & artifact provenance:** a small, auditable Trusted Computing Base (`embit` is the sole runtime dependency) combining a **Pre-Execution Tool Gate (`VeritasToolGate`)**, append-only **Agent Flight Recorder**, and cryptographic **Anti-Self-Certification** (*"Truth for AI, not AI as truth"*).  
+> License: **Apache-2.0** (code; [LICENSE](LICENSE), [NOTICE](NOTICE)) · **CC-BY-4.0** (specifications under `docs/`).  
+> Looking for the human-operated Desktop Notary GUI (Hardware Wallet / Air-Gap PSBT)? See [`veritas-notary-desktop`](https://github.com/adepthus/VeritasTimechainApp) ([GitLab](https://gitlab.com/adepthus/veritas-notary-desktop)).
 
-## 30 seconds to fail-closed
+The installable core is `veritas_lite` without `extensions/`. `veritas_lite/extensions/robot_mesh` is an optional mission harness — never imported by the core, and not a Safety PLC.
+
+---
+
+## 30-Second Quickstart & Fail-Closed Proof (Offline)
 
 ```bash
+pip install -e .
+python examples/demo_30s.py   # Runs flight recorder, signed bundle, and 1-byte tamper rejection
+```
+
+Or run the CLI directly (zero network required):
+
+```bash
+# 1. Agent Flight Recorder — append-only causal chain (anti-branching, fsync)
 veritas-lite step --chain agent_log.jsonl \
   --hypothesis "Deploy policy v2 only if eval accuracy >= 0.95" \
   --falsifier "Any benchmark regression below 0.95 aborts release" \
   --input-text "eval_suite_v2" --procedure-text "harness_r1" --output-text "acc=0.97"
 
-# Flip one byte in agent_log.jsonl, then:
 veritas-lite verify-chain agent_log.jsonl
-# exit status is not 0. The chain is refused.
-```
+# -> OK: 1 step(s) verified, tip=<rolling_hash>
+# Flip 1 byte in agent_log.jsonl -> re-run -> non-zero exit (refused fail-closed)
 
-`python examples/demo_30s.py` runs the same class of checks, including a signed bundle and a one-byte manifest tamper.
+# 2. Dataset & Eval Integrity Gate — freeze directory, seal bundle, verify
+veritas-lite manifest examples/sample_dataset -o manifest.json --print-root
+veritas-lite bundle --content manifest.json --out manifest.bundle.json \
+  --claim "Frozen evaluation corpus v1"
+veritas-lite gate --bundle manifest.bundle.json --content manifest.json --require-canonical-mass
+# -> Integrity Gate: PASS (exit 0); flip 1 byte in manifest.json -> FAIL (exit 1)
+```
 
 ---
 
@@ -59,36 +77,6 @@ gate.export_bundle("agent_flight.bundle.json")  # Full-envelope BIP-340 signed b
 ```
 
 Works with both synchronous functions and `async def` MCP / LangGraph tool handlers.
-
----
-
-## 30-Second Proof (Run Locally, Zero Network Required)
-
-```bash
-pip install -e .
-python examples/demo_30s.py
-```
-
-Or run the CLI directly:
-
-```bash
-# 1. Agent Flight Recorder — append-only causal chain (anti-branching)
-veritas-lite step --chain agent_log.jsonl \
-  --hypothesis "Deploy policy v2 only if eval accuracy >= 0.95" \
-  --falsifier "Any benchmark regression below 0.95 aborts release" \
-  --input-text "eval_suite_v2" --procedure-text "harness_r1" --output-text "acc=0.97"
-
-veritas-lite verify-chain agent_log.jsonl
-# -> OK: 1 step(s) verified, tip=<rolling_hash>
-
-# 2. AI Dataset & Eval Integrity Gate — freeze directory, sign full envelope, verify
-veritas-lite manifest examples/sample_dataset -o manifest.json --print-root
-veritas-lite bundle --content manifest.json --out manifest.bundle.json \
-  --claim "Frozen evaluation corpus v1"
-veritas-lite gate --bundle manifest.bundle.json --content manifest.json --require-canonical-mass
-# -> Integrity Gate: PASS (exit 0)
-# Flip 1 byte in manifest.json -> re-run gate -> FAIL (exit 1)
-```
 
 ---
 
