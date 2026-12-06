@@ -41,6 +41,9 @@ all = ["opentimestamps>=0.4.5", "pqcrypto>=1.0.0"]
 
 [project.scripts]
 veritas-lite = "veritas_lite.cli:main"
+veritas-verify = "veritas_lite.veritas_ai_verify:main"
+veritas-check = "veritas_lite.veritas_check:main"
+veritas-stream = "veritas_lite.stream:main"
 
 [tool.setuptools.packages.find]
 include = ["veritas_lite*"]

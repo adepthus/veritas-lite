@@ -94,5 +94,5 @@ An append-only causal chain of agent steps (`IterationStep`) persisted as file-l
 
 `dM_verifiability / dM_irreversibility = 0` remains the mass rule: confirmations and bonds do not promote `UNVERIFIED`.
 
-See [docs/QUANTUM_THREAT_MATRIX.md](QUANTUM_THREAT_MATRIX.md) for the Post-Quantum Threat Matrix and the `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`) hybrid specification.
+See [docs/QUANTUM_THREAT_MATRIX.md](QUANTUM_THREAT_MATRIX.md) for the Post-Quantum Threat Matrix and the `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`) hybrid specification, and [docs/STREAMING_V1.md](STREAMING_V1.md) for `VERITAS-STREAM-V1` and `EQUIVOCATION_PROOF`.
 

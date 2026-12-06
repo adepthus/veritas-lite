@@ -1,0 +1,39 @@
+{
+  "schema": "veritas_equivocation_proof_v1",
+  "violation": "EQUIVOCATION_SAME_SEQ",
+  "stream_id": "vec-stream-v1",
+  "checkpoint_a": {
+    "schema": "veritas_stream_checkpoint_v1",
+    "stream_id": "vec-stream-v1",
+    "seq": 1,
+    "tree_size": 2,
+    "tree_root": "27349979225d3815860f9c1a533339b0a89951dcd30e34fb2dc60491cf0abc6b",
+    "last_chunk_hash": "8a6fe638bd467606453edbc8f7ed0d247fb3223d31efcc95cc4838dffa4e4279",
+    "is_eos": false,
+    "anchor_after_block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "anchor_before_ots": null,
+    "witness_roots": {},
+    "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+    "pqc_alg": null,
+    "pqc_pubkey": null,
+    "scheme": "veritas/stream-checkpoint/v1",
+    "schnorr_hex": "fe9411302451fc762337bcd55575895240946b3c5e27695efae1ed7da26a040a2beab339ae452d931ae261a8c54534d64ac5541ebf2e0394c098d707d37d0a46"
+  },
+  "checkpoint_b": {
+    "schema": "veritas_stream_checkpoint_v1",
+    "stream_id": "vec-stream-v1",
+    "seq": 1,
+    "tree_size": 2,
+    "tree_root": "095af5b8dab80e2237bf3797ea1c3fce2b8d1562bc923ce3b964d332443c67fc",
+    "last_chunk_hash": "be7496638d48e0bd10b692f58e014cd8e16731ef022e6141defd0761faf4c512",
+    "is_eos": false,
+    "anchor_after_block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "anchor_before_ots": null,
+    "witness_roots": {},
+    "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+    "pqc_alg": null,
+    "pqc_pubkey": null,
+    "scheme": "veritas/stream-checkpoint/v1",
+    "schnorr_hex": "99d0f9fc6d6320579e4b88b2d67ccc87c725f8c0381d11e51f69e9d6036ca2c7c2bb8e0db6a31d773f6388105f558d9af9dc402743919d51090705e694d0c025"
+  }
+}

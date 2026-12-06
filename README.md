@@ -139,6 +139,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 | `veritas-lite batch` | Batch verified flight-recorder steps, bundles, or SHA-256 digests into one RFC 6962 `veritas_epoch_batch_v1` Merkle epoch |
 | `veritas-lite verify-batch` | Fail-closed verification of a `veritas_epoch_batch_v1` JSON file (and optional `--leaf` inclusion check) |
 | `veritas-lite op-return` | Build canonical Bitcoin Mainnet `OP_RETURN` scriptPubKey (`<= 80 B` payload or `--epoch-root <64hex>` for `37 B` `VRT1` epoch script) |
+| `veritas-lite stream` | Audit `VERITAS-STREAM-V1` streams (`EOS`, Time-Sandwich, RFC 6962) & detect/verify `EQUIVOCATION_PROOF` (direct aliases: `veritas-stream`, `veritas-verify`, `veritas-check`) |
 
 ---
 
@@ -146,6 +147,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 
 - **Specification (CC-BY-4.0):** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
 - **Quantum Threat Matrix & Hybrid `v2`:** [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md)
+- **Verifiable Streaming & Equivocation Proofs:** [docs/STREAMING_V1.md](docs/STREAMING_V1.md)
 - **AI Safety 1-Pager:** [docs/AI_SAFETY_ONE_PAGER.md](docs/AI_SAFETY_ONE_PAGER.md)
 - **Project Origin:** [ORIGIN.md](ORIGIN.md)
 - **Test Suite:** `pytest -v` (enforces zero-GUI AST isolation, fail-closed invariants, Anti-Self-Certification, persistent flight recorder, `CHECK-V1` golden vectors, and end-to-end CLI/demo execution)

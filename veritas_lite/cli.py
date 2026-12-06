@@ -16,6 +16,7 @@ Subcommands:
   - batch         : Batch chain steps, bundles, or digests into a single RFC 6962 Merkle epoch
   - verify-batch  : Fail-closed verification of a veritas_epoch_batch_v1 JSON file
   - op-return     : Build canonical Bitcoin Mainnet OP_RETURN script (<= 80 B data or 37 B VRT1 epoch)
+  - stream        : Audit VERITAS-STREAM-V1 streams & detect/verify curator EQUIVOCATION_PROOF
 """
 from __future__ import annotations
 
@@ -468,8 +469,18 @@ def build_parser() -> argparse.ArgumentParser:
     opreturn.add_argument("--dual-combiner", action="store_true", help="Set VRT1 flag 0x02 (SHA-256 + BLAKE2b dual combiner)")
     opreturn.set_defaults(func=_cmd_op_return)
 
+    stream = sub.add_parser("stream", help="Audit VERITAS-STREAM-V1 logs and detect/verify EQUIVOCATION_PROOF")
+    stream.add_argument("stream_args", nargs=argparse.REMAINDER, help="Arguments forwarded to veritas-stream")
+    stream.set_defaults(func=_cmd_stream)
+
     parser.set_defaults(func=None)
     return parser
+
+
+def _cmd_stream(args) -> int:
+    from .stream import main as stream_main
+
+    return stream_main(list(args.stream_args or []))
 
 
 def main(argv=None) -> int:

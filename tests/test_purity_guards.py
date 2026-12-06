@@ -168,7 +168,7 @@ def test_importing_core_does_not_load_extensions_or_robot_mesh():
     """Importing core entrypoints in a fresh subprocess must not load extensions/robot_mesh/dual_rail/pqc backends."""
     probe = (
         "import importlib, pathlib, sys\n"
-        "for mod in ('veritas_lite', 'veritas_lite.veritas_engine', 'veritas_lite.cli', 'veritas_lite.pqc_core'):\n"
+        "for mod in ('veritas_lite', 'veritas_lite.veritas_engine', 'veritas_lite.cli', 'veritas_lite.pqc_core', 'veritas_lite.stream'):\n"
         "    importlib.import_module(mod)\n"
         "pkg_dir = pathlib.Path(sys.modules['veritas_lite'].__file__).resolve().parent\n"
         f"expected_dir = pathlib.Path({str(PKG_DIR)!r}).resolve()\n"
