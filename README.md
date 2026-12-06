@@ -1,7 +1,7 @@
-# Veritas Lite (`veritas-lite` v1.1.3)
+# Veritas Lite (`veritas-lite` v1.2.0)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release: v1.1.3](https://img.shields.io/badge/Release-v1.1.3-brightgreen.svg)](CHANGELOG.md)
+[![Release: v1.2.0](https://img.shields.io/badge/Release-v1.2.0-brightgreen.svg)](CHANGELOG.md)
 [![Runtime Deps: embit only](https://img.shields.io/badge/Dependencies-embit%20only-informational.svg)](pyproject.toml)
 
 **Minimal, serverless, CA-free cryptographic provenance engine and fail-closed integrity verifier for AI agents, datasets, and autonomous pipelines.**  
@@ -80,7 +80,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 
 ---
 
-## Core Architectural Invariants (`v1.1.3`)
+## Core Architectural Invariants (`v1.2.0`)
 
 1. **Two-Layer Envelope Binding (`veritas/bundle-sig/v1` + `bundle_digest`)**
    - **Layer 1 (Author's Immutable Commitment):** BIP-340 Schnorr signs the canonical JSON of `{schema, created_at, content_sha256, content_blake2b, content_name, identity, seal, ai_claim}` and defines `bundle_digest = SHA-256(...)`. Mutating `ai_claim`, `created_at`, `content_name`, `seal`, or `identity` invalidates the signature fail-closed.

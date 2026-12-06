@@ -5,7 +5,7 @@ License: Apache-2.0 (see LICENSE and NOTICE).
 """
 from __future__ import annotations
 
-__version__ = "1.1.3"
+__version__ = "1.2.0"
 
 from .agent_gate import (
     PRE_EXECUTION_OUTPUT_SENTINEL,

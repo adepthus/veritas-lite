@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Unified headless CLI for `veritas-lite` v1.1.3.
+"""Unified headless CLI for `veritas-lite` v1.2.0.
 
 License: Apache-2.0 (see LICENSE and NOTICE).
 

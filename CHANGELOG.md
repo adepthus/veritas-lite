@@ -2,6 +2,21 @@
 
 All notable engineering changes to `veritas-lite` are documented in this file.
 
+## [1.2.0] - 2026-12-06
+
+Major feature and verification release preserving the pure Layer 1 core (`dependencies = ["embit>=0.6.0"]`, zero GUI, zero network requirement for offline verification) and the frozen `veritas/bundle-sig/v1` / `CHECK-V1` contracts.
+
+### Formal Verification (`formal/`)
+- **Machine-Checked Lean 4 Proofs (`leanprover/lean4:v4.16.0`, zero Mathlib):** Modeled `CHECK-V1`, `VeritasToolGate`, Anti-Self-Certification, Cross-Domain Anti-Replay, and Hybrid v2 Fail-Closed policy across 25 constructive theorems (21 security theorems + 4 non-vacuity witnesses) with `0` `sorry`, `0` `admit`, `0` global `axiom`, and `0` `Classical.choice` (`lake build` + `.github/workflows/lean.yml`).
+
+### Post-Quantum Hybrid Envelopes (`[pqc]`, `veritas/bundle-sig/v2`)
+- **Hybrid `BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`:** Added optional `pqc = ["pqcrypto>=1.0.0"]` extra with lazy `veritas_lite/pqc_core.py` backend abstraction (zero PQC imports in base runtime) verified against official NIST ACVP KAT `tcId=159`.
+- **Fail-Closed Policy & Threat Clarity:** Enforced Dual-OR `Anti-Self-Certification`, explicit `require_pqc` anti-downgrade rejection (`PQC_REQUIRED_DOWNGRADE_REJECTED`), `PQC_BACKEND_UNAVAILABLE` handling, `--require-pqc` CLI support, `docs/QUANTUM_THREAT_MATRIX.md`, and 7 test vectors under `test_vectors/check_v1_pqc/`.
+
+### Verifiable Streaming, Equivocation & CLI Entry Points (`VERITAS-STREAM-V1`)
+- **Append-Only Stream Protocol (`veritas_lite/stream.py`, `veritas_lite/_stream_merkle.py`):** Reuses RFC 6962 `0x00`/`0x01` Merkle hashing with Section 2.1.2 consistency proofs, domain-separated chunks (`veritas/stream-chunk/v1`) and checkpoints (`veritas/stream-checkpoint/v1` and `v2`), explicit `EOS` (`TRUNCATED_STREAM` protection), `Time-Sandwich` anchoring (`anchor_after_block_hash` / `anchor_before_ots`), and offline anti-framing `EQUIVOCATION_PROOF` verification (`docs/STREAMING_V1.md`, `test_vectors/stream_v1/`).
+- **CLI & Zero-Mock Demos:** Added `veritas-lite stream ...` and console entry points (`veritas-verify`, `veritas-check`, `veritas-stream`) alongside runnable zero-mock demos (`examples/mcp_tool_gate_demo.py`, `examples/stream_equivocation_demo.py`).
+
 ## [1.1.3] - 2026-12-04
 
 Consolidation and fail-closed edge-case hardening patch (`veritas-lite>=1.1.0,<2.0.0` public API contract unchanged).

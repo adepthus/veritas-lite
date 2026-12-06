@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Veritas Lite v1.1.3 — 30-Second Proof > Manifesto Demo (offline, zero network).
+"""Veritas Lite v1.2.0 — 30-Second Proof > Manifesto Demo (offline, zero network).
 
 Demonstrates four verifiable safety invariants in under 2 seconds:
   1. Pre-Execution Gate (`VeritasToolGate` + Agent Flight Recorder):
@@ -49,7 +49,7 @@ def main() -> int:
     agent_pub = xonly_pubkey_from_privkey(agent_priv).hex()
     verifier_pub = xonly_pubkey_from_privkey(verifier_priv).hex()
 
-    print("=== VERITAS LITE v1.1.3 — 30-SECOND PROOF ===")
+    print("=== VERITAS LITE v1.2.0 — 30-SECOND PROOF ===")
     print(f"Demo agent BIP-340 x-only pubkey   : {agent_pub[:16]}...{agent_pub[-8:]}")
     print(f"Demo verifier BIP-340 x-only pubkey: {verifier_pub[:16]}...{verifier_pub[-8:]}\n")
 

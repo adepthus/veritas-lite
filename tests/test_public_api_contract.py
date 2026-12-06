@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Frozen public surface of veritas-lite 1.1.3 and the symbols the desktop bridge imports.
+"""Frozen public surface of veritas-lite 1.2.0 and the symbols the desktop bridge imports.
 
 Parameter shape is kind:name:r|d (required or defaulted). Default values are not frozen,
 so a repr change cannot silently rewrite the contract. Renaming, reordering, or dropping
@@ -16,7 +16,7 @@ import veritas_lite
 
 ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = ROOT.parent / "veritas-notary-desktop"
-VERSION = "1.1.3"
+VERSION = "1.2.0"
 
 PUBLIC_ALL = (
     '__version__',
@@ -329,20 +329,34 @@ def _imported_names(tree: ast.AST, module_name: str) -> set[str]:
 
 
 def test_frozen_desktop_map_matches_live_shim_imports_when_desktop_is_present():
-    if not (DESKTOP / "_veritas_lite_bridge.py").is_file():
+    if (DESKTOP / "src" / "veritas_desktop" / "notary" / "_veritas_lite_bridge.py").is_file():
+        shim_files = (
+            DESKTOP / "src" / "veritas_desktop" / "notary" / "audit_trail.py",
+            DESKTOP / "src" / "veritas_desktop" / "notary" / "timestamp_engine.py",
+            DESKTOP / "src" / "veritas_desktop" / "ai" / "veritas_ai_bundle.py",
+            DESKTOP / "src" / "veritas_desktop" / "ai" / "veritas_ai_receipt.py",
+            DESKTOP / "src" / "veritas_desktop" / "ai" / "veritas_ai_verify.py",
+            DESKTOP / "src" / "veritas_desktop" / "ai" / "veritas_check.py",
+            DESKTOP / "src" / "veritas_desktop" / "notary" / "veritas_engine.py",
+            DESKTOP / "src" / "veritas_desktop" / "ai" / "veritas_iteration_loop.py",
+            DESKTOP / "src" / "veritas_desktop" / "notary" / "veritas_manifest.py",
+            DESKTOP / "scripts" / "veritas_integrity_gate.py",
+        )
+    elif (DESKTOP / "_veritas_lite_bridge.py").is_file():
+        shim_files = (
+            DESKTOP / "audit_trail.py",
+            DESKTOP / "timestamp_engine.py",
+            DESKTOP / "veritas_ai_bundle.py",
+            DESKTOP / "veritas_ai_receipt.py",
+            DESKTOP / "veritas_ai_verify.py",
+            DESKTOP / "veritas_check.py",
+            DESKTOP / "veritas_engine.py",
+            DESKTOP / "veritas_iteration_loop.py",
+            DESKTOP / "veritas_manifest.py",
+            DESKTOP / "skrypty" / "veritas_integrity_gate.py",
+        )
+    else:
         return
-    shim_files = (
-        DESKTOP / "audit_trail.py",
-        DESKTOP / "timestamp_engine.py",
-        DESKTOP / "veritas_ai_bundle.py",
-        DESKTOP / "veritas_ai_receipt.py",
-        DESKTOP / "veritas_ai_verify.py",
-        DESKTOP / "veritas_check.py",
-        DESKTOP / "veritas_engine.py",
-        DESKTOP / "veritas_iteration_loop.py",
-        DESKTOP / "veritas_manifest.py",
-        DESKTOP / "skrypty" / "veritas_integrity_gate.py",
-    )
     live = {module: set() for module in DESKTOP_IMPORTS}
     for path in shim_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
