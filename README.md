@@ -145,6 +145,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 ## Documentation & Verification
 
 - **Specification (CC-BY-4.0):** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
+- **Quantum Threat Matrix & Hybrid `v2`:** [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md)
 - **AI Safety 1-Pager:** [docs/AI_SAFETY_ONE_PAGER.md](docs/AI_SAFETY_ONE_PAGER.md)
 - **Project Origin:** [ORIGIN.md](ORIGIN.md)
 - **Test Suite:** `pytest -v` (enforces zero-GUI AST isolation, fail-closed invariants, Anti-Self-Certification, persistent flight recorder, `CHECK-V1` golden vectors, and end-to-end CLI/demo execution)

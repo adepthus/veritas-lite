@@ -165,10 +165,10 @@ def test_core_never_imports_extensions_ast():
 
 
 def test_importing_core_does_not_load_extensions_or_robot_mesh():
-    """Importing core entrypoints in a fresh subprocess must not load extensions/robot_mesh/dual_rail."""
+    """Importing core entrypoints in a fresh subprocess must not load extensions/robot_mesh/dual_rail/pqc backends."""
     probe = (
         "import importlib, pathlib, sys\n"
-        "for mod in ('veritas_lite', 'veritas_lite.veritas_engine', 'veritas_lite.cli'):\n"
+        "for mod in ('veritas_lite', 'veritas_lite.veritas_engine', 'veritas_lite.cli', 'veritas_lite.pqc_core'):\n"
         "    importlib.import_module(mod)\n"
         "pkg_dir = pathlib.Path(sys.modules['veritas_lite'].__file__).resolve().parent\n"
         f"expected_dir = pathlib.Path({str(PKG_DIR)!r}).resolve()\n"
@@ -179,8 +179,12 @@ def test_importing_core_does_not_load_extensions_or_robot_mesh():
         "    or m.startswith('veritas_lite.extensions.')\n"
         "    or 'robot_mesh' in m\n"
         "    or 'dual_rail' in m\n"
+        "    or m == 'pqcrypto'\n"
+        "    or m.startswith('pqcrypto.')\n"
+        "    or m == 'Crypto'\n"
+        "    or m.startswith('Crypto.')\n"
         ")\n"
-        "assert not leaked, f'Extensions loaded during core import: {leaked}'\n"
+        "assert not leaked, f'Optional extensions/PQC backends loaded during core import: {leaked}'\n"
     )
     res = subprocess.run(
         [sys.executable, "-c", probe],

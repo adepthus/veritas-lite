@@ -1,0 +1,53 @@
+{
+  "schema": "veritas_ai_bundle_v1",
+  "created_at": "2026-12-06T12:00:00Z",
+  "content_sha256": "a04bcb6a1a2d12cc88b87139137ba7c972cb327e62e4193b9330e98ee8e67c2a",
+  "content_blake2b": "9d3a2ca00e882ecd5402915243c0c732f0408df02af2e8ff8a24890451a6695d",
+  "identity": {
+    "pubkey_xonly": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "taproot_xonly": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "key_type": "bip340-untweaked-xonly"
+  },
+  "seal": {
+    "height_a": 0,
+    "hash_a": "a04bcb6a1a2d12cc88b87139137ba7c972cb327e62e4193b9330e98ee8e67c2a",
+    "glyph": "",
+    "epistemic_tag": "VERITAS-LITE-V1",
+    "seal_id": "blake2b_07667cc83930ca6264e83e589fdd2a5c0948fd7254330e176eab6be9a36b1e16"
+  },
+  "l2": {},
+  "l1": {
+    "txid": null,
+    "rail": "none",
+    "intent": "notary"
+  },
+  "epistemic_mass": {
+    "m_irreversibility": {
+      "score": 1.94591,
+      "unit": "veritas_pow_commitment_index_l3",
+      "params_version": "irreversibility_params_v1",
+      "depth_convention": "delta_h = max(0, h_tip - h_anchor)",
+      "confirmations_btc": 6,
+      "confirmations_xtb": 0,
+      "dual_rail_final": false,
+      "fee_sats": 0,
+      "fidelity_bond_sats": 0,
+      "semantics": "Ordering index (not a physical unit) of the cost of revising the public commitment, computed from the currently observed tips. Does NOT measure truth of content."
+    },
+    "m_verifiability": {
+      "state": "UNVERIFIED",
+      "mechanism": null,
+      "evidence_ref": null,
+      "notice": "UNVERIFIED CONTENT: PoW anchor proves commitment irreversibility only, not semantic truth."
+    },
+    "warning_unverified": true
+  },
+  "signatures": {
+    "scheme": "veritas/bundle-sig/v1",
+    "bundle_digest": "0da2ee81fa6c0b19bb18d9056c44200c0ca8b8082dfb0273bc0923331f39f3b5",
+    "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "schnorr_hex": "29e17a9de2eb42190e3b95d1af3f9b357f125a42c22912b8fdad4579a56b41f2fd42101cbcfb9b6f214635694599058ff9f1dfc1e0de4d1d222fe7202ea7a35a"
+  },
+  "ai_claim": "Legacy v1 BIP-340 bundle",
+  "content_utf8": "Veritas FIPS 205 hybrid envelope test payload\n"
+}

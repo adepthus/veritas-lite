@@ -35,6 +35,11 @@ def main(argv=None) -> int:
         help="Require full-envelope veritas/bundle-sig/v1 signature (reject legacy content-hash-only signatures)",
     )
     parser.add_argument("--require-canonical-mass", action="store_true", help="Require canonical two-component M_E")
+    parser.add_argument(
+        "--require-pqc",
+        action="store_true",
+        help="Require hybrid post-quantum veritas/bundle-sig/v2 (reject v1 downgrade)",
+    )
     args = parser.parse_args(argv)
 
     bundle = Path(args.bundle)
@@ -55,6 +60,8 @@ def main(argv=None) -> int:
         vargs.append("--require-envelope-signature")
     if args.require_canonical_mass:
         vargs.append("--require-canonical-mass")
+    if args.require_pqc:
+        vargs.append("--require-pqc")
 
     code = verify_main(vargs)
     if code == 0:

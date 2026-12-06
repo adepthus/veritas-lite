@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 SCHEMA = "veritas_ai_bundle_v1"
 BUNDLE_SIG_SCHEME_V1 = "veritas/bundle-sig/v1"
+BUNDLE_SIG_SCHEME_V2 = "veritas/bundle-sig/v2"
 AUTHOR_COMMITMENT_FIELDS = (
     "schema",
     "created_at",
@@ -56,6 +57,11 @@ def canonical_bundle_signing_bytes(bundle: Dict[str, Any]) -> bytes:
 def compute_bundle_digest(bundle: Dict[str, Any]) -> str:
     """Canonical 64-hex SHA-256 digest of the author's immutable commitment envelope."""
     return hashlib.sha256(canonical_bundle_signing_bytes(bundle)).hexdigest()
+
+
+def canonical_bundle_signing_bytes_v2(bundle: Dict[str, Any]) -> bytes:
+    """Domain-separated binary preimage signed in hybrid v2: `b'veritas/bundle-sig/v2' + bundle_digest_bytes`."""
+    return BUNDLE_SIG_SCHEME_V2.encode("ascii") + bytes.fromhex(compute_bundle_digest(bundle))
 
 
 def _sha256_file(path: str) -> str:
@@ -148,8 +154,10 @@ def build_ai_bundle(
     verifiability_evidence: Optional[Dict[str, Any]] = None,
     sign_privkey: Optional[bytes] = None,
     extra: Optional[Dict[str, Any]] = None,
+    sign_pqc_privkey: Optional[bytes] = None,
+    pqc_pubkey: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Construct a `veritas_ai_bundle_v1` dict with two-layer envelope binding (`veritas/bundle-sig/v1`)."""
+    """Construct a `veritas_ai_bundle_v1` dict with v1 (BIP-340) or hybrid v2 (BIP-340 + SLH-DSA) binding."""
     sha = content_sha256
     blake = content_blake2b
     if content_path:
@@ -172,6 +180,29 @@ def build_ai_bundle(
         eff_identity.setdefault("pubkey_xonly", signer_pub_hex)
         eff_identity.setdefault("taproot_xonly", signer_pub_hex)
         eff_identity.setdefault("key_type", KEY_TYPE_BIP340_UNTWEAKED)
+
+    pqc_pub_hex: Optional[str] = None
+    if sign_pqc_privkey is not None:
+        if sign_privkey is None or not sha:
+            raise ValueError("Hybrid v2 signing requires both BIP-340 sign_privkey and content hashes")
+        from .pqc_core import (
+            PQC_ALG_SLH_DSA_SHA2_128S,
+            PQC_PRIVKEY_BYTES,
+            validate_pqc_pubkey_hex,
+        )
+
+        sk_pqc_bytes = bytes(sign_pqc_privkey)
+        if len(sk_pqc_bytes) != PQC_PRIVKEY_BYTES:
+            raise ValueError(f"sign_pqc_privkey must be {PQC_PRIVKEY_BYTES} bytes, got {len(sk_pqc_bytes)}")
+        derived_pqc_pub = sk_pqc_bytes[32:].hex()
+        pqc_pub_hex = pqc_pubkey if pqc_pubkey is not None else derived_pqc_pub
+        _, pk_err = validate_pqc_pubkey_hex(pqc_pub_hex)
+        if pk_err:
+            raise ValueError(f"Invalid pqc_pubkey: {pk_err}")
+        if pqc_pub_hex != derived_pqc_pub:
+            raise ValueError("Provided pqc_pubkey does not match sign_pqc_privkey")
+        eff_identity.setdefault("pqc_alg", PQC_ALG_SLH_DSA_SHA2_128S)
+        eff_identity.setdefault("pqc_pubkey", pqc_pub_hex)
 
     eff_seal = dict(seal or {})
     if not eff_seal.get("seal_id") and sha:
@@ -229,13 +260,32 @@ def build_ai_bundle(
     if sign_privkey is not None and sha and signer_pub_hex:
         from .crypto_core import sign_schnorr
 
-        envelope_bytes = canonical_bundle_signing_bytes(bundle)
-        sig_hex = sign_schnorr(sign_privkey, envelope_bytes).hex()
-        if isinstance(bundle["signatures"], dict):
-            bundle["signatures"]["scheme"] = BUNDLE_SIG_SCHEME_V1
-            bundle["signatures"]["bundle_digest"] = b_digest
-            bundle["signatures"]["pubkey"] = signer_pub_hex
-            bundle["signatures"]["schnorr_hex"] = sig_hex
+        if sign_pqc_privkey is not None and pqc_pub_hex:
+            from .pqc_core import (
+                PQC_ALG_SLH_DSA_SHA2_128S,
+                encode_pqc_sig_b64,
+                sign_slh_dsa,
+            )
+
+            envelope_v2 = canonical_bundle_signing_bytes_v2(bundle)
+            sig_hex = sign_schnorr(sign_privkey, envelope_v2).hex()
+            pqc_sig_b64 = encode_pqc_sig_b64(sign_slh_dsa(sign_pqc_privkey, envelope_v2))
+            if isinstance(bundle["signatures"], dict):
+                bundle["signatures"]["scheme"] = BUNDLE_SIG_SCHEME_V2
+                bundle["signatures"]["bundle_digest"] = b_digest
+                bundle["signatures"]["pubkey"] = signer_pub_hex
+                bundle["signatures"]["schnorr_hex"] = sig_hex
+                bundle["signatures"]["pqc_alg"] = PQC_ALG_SLH_DSA_SHA2_128S
+                bundle["signatures"]["pqc_pubkey"] = pqc_pub_hex
+                bundle["signatures"]["pqc_sig"] = pqc_sig_b64
+        else:
+            envelope_bytes = canonical_bundle_signing_bytes(bundle)
+            sig_hex = sign_schnorr(sign_privkey, envelope_bytes).hex()
+            if isinstance(bundle["signatures"], dict):
+                bundle["signatures"]["scheme"] = BUNDLE_SIG_SCHEME_V1
+                bundle["signatures"]["bundle_digest"] = b_digest
+                bundle["signatures"]["pubkey"] = signer_pub_hex
+                bundle["signatures"]["schnorr_hex"] = sig_hex
 
     return bundle
 

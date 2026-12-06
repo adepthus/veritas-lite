@@ -37,8 +37,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from ._json_strict import strict_json_load_file
 from .veritas_ai_bundle import (
     BUNDLE_SIG_SCHEME_V1,
+    BUNDLE_SIG_SCHEME_V2,
     SCHEMA,
     canonical_bundle_signing_bytes,
+    canonical_bundle_signing_bytes_v2,
     compute_bundle_digest,
     validate_ai_bundle_structure,
 )
@@ -263,6 +265,27 @@ def validate_epistemic_mass_section(
                 content_sha256=content_sha256,
             )
         )
+        from .pqc_core import evidence_has_pqc_fields, validate_pqc_verifiability_evidence
+
+        if evidence_has_pqc_fields(verif):
+            ident_pqc = identity.get("pqc_pubkey") if isinstance(identity, dict) else None
+            pqc_claimants = [str(ident_pqc)] if isinstance(ident_pqc, str) else []
+            eff_target = str(
+                bundle_digest
+                or verif.get("bundle_digest")
+                or content_sha256
+                or verif.get("content_sha256")
+                or ""
+            ).strip().lower()
+            errs.extend(
+                validate_pqc_verifiability_evidence(
+                    state,
+                    verif,
+                    claimant_pqc_pubkeys=pqc_claimants,
+                    eff_target_digest=eff_target,
+                    require_pqc=False,
+                )
+            )
     else:
         if UNVERIFIED_CONTENT_NOTICE not in notice:
             errs.append(
@@ -345,7 +368,7 @@ def _expected_seal_id(seal: Dict[str, Any], content_sha: str) -> Optional[str]:
     return None
 
 
-def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
+def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
     sigs = bundle.get("signatures")
     if sigs is None:
         return []
@@ -353,19 +376,23 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
     ident_pub, ident_errs = resolve_identity_pubkey(ident)
     default_pub = ident_pub or ""
     ident_invalid = "; ".join(ident_errs) if ident_errs else ""
-    entries: List[Dict[str, str]] = []
+    entries: List[Dict[str, Any]] = []
     if isinstance(sigs, dict):
         sig_hex = str(sigs.get("schnorr_hex") or sigs.get("sig") or "").strip()
         explicit_pub = str(sigs.get("pubkey") or "").strip()
         scheme = str(sigs.get("scheme") or "").strip()
         bundle_digest = str(sigs.get("bundle_digest") or "").strip()
         if sig_hex:
-            entry = {
+            entry: Dict[str, Any] = {
                 "sig": sig_hex,
                 "pubkey": explicit_pub or default_pub,
                 "explicit_pubkey": explicit_pub,
                 "scheme": scheme,
                 "bundle_digest": bundle_digest,
+                "pqc_alg": sigs.get("pqc_alg"),
+                "pqc_pubkey": sigs.get("pqc_pubkey") if "pqc_pubkey" in sigs else ident.get("pqc_pubkey"),
+                "explicit_pqc_pubkey": sigs.get("pqc_pubkey"),
+                "pqc_sig": sigs.get("pqc_sig"),
             }
             if ident_invalid and not explicit_pub:
                 entry["invalid"] = ident_invalid
@@ -377,6 +404,10 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
                 "explicit_pubkey": explicit_pub,
                 "scheme": scheme,
                 "bundle_digest": bundle_digest,
+                "pqc_alg": sigs.get("pqc_alg"),
+                "pqc_pubkey": sigs.get("pqc_pubkey"),
+                "explicit_pqc_pubkey": sigs.get("pqc_pubkey"),
+                "pqc_sig": sigs.get("pqc_sig"),
                 "invalid": ident_invalid or "incomplete signature metadata (non-empty signatures object missing schnorr_hex)",
             })
     elif isinstance(sigs, list):
@@ -389,6 +420,10 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, str]]:
                     "explicit_pubkey": explicit_pub,
                     "scheme": str(item.get("scheme") or "").strip(),
                     "bundle_digest": str(item.get("bundle_digest") or "").strip(),
+                    "pqc_alg": item.get("pqc_alg"),
+                    "pqc_pubkey": item.get("pqc_pubkey") if "pqc_pubkey" in item else ident.get("pqc_pubkey"),
+                    "explicit_pqc_pubkey": item.get("pqc_pubkey"),
+                    "pqc_sig": item.get("pqc_sig"),
                 }
                 if ident_invalid and not explicit_pub:
                     entry["invalid"] = ident_invalid
@@ -454,12 +489,57 @@ def _collect_claimant_pubkeys(
     return sorted(claimant_set), mismatch_errs
 
 
+def _collect_claimant_pqc_pubkeys(
+    bundle: Dict[str, Any],
+    entries: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Collect valid PQC claimant pubkeys from identity + signatures and catch mismatches."""
+    from .pqc_core import validate_pqc_alg, validate_pqc_pubkey_hex
+
+    pqc_set: Set[str] = set()
+    errs: List[str] = []
+
+    ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
+    ident_pqc_alg = ident.get("pqc_alg")
+    if ident_pqc_alg is not None:
+        alg_err = validate_pqc_alg(ident_pqc_alg)
+        if alg_err:
+            errs.append(f"identity: {alg_err}")
+    ident_pqc_pub = ident.get("pqc_pubkey")
+    valid_ident_pqc: Optional[str] = None
+    if ident_pqc_pub is not None:
+        _, pk_err = validate_pqc_pubkey_hex(ident_pqc_pub)
+        if pk_err:
+            errs.append(f"identity: {pk_err}")
+        else:
+            valid_ident_pqc = str(ident_pqc_pub)
+            pqc_set.add(valid_ident_pqc)
+
+    sig_entries = _signature_entries(bundle) if entries is None else entries
+    for idx, e in enumerate(sig_entries):
+        ep = e.get("explicit_pqc_pubkey")
+        if ep is not None:
+            _, ep_err = validate_pqc_pubkey_hex(ep)
+            if ep_err is None:
+                pqc_set.add(str(ep))
+                if valid_ident_pqc is not None and str(ep) != valid_ident_pqc:
+                    errs.append(
+                        f"signatures[{idx}]: pqc_pubkey mismatch "
+                        f"(signature={str(ep)[:16]}... != identity={valid_ident_pqc[:16]}...)"
+                    )
+        if e.get("pqc_alg") is not None and ident_pqc_alg is not None and e.get("pqc_alg") != ident_pqc_alg:
+            errs.append(f"signatures[{idx}]: pqc_alg mismatch with identity")
+
+    return sorted(pqc_set), errs
+
+
 def verify_bundle_dict(
     bundle: Dict[str, Any],
     content_path: Optional[str] = None,
     require_signature: bool = False,
     require_canonical_mass: bool = False,
     require_envelope_signature: bool = False,
+    require_pqc: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """Fail-closed verification of a `veritas_ai_bundle_v1` dict.
 
@@ -536,6 +616,8 @@ def verify_bundle_dict(
     entries = _signature_entries(bundle)
     claimant_pks, pk_mismatch_errs = _collect_claimant_pubkeys(bundle, entries)
     errs.extend(pk_mismatch_errs)
+    claimant_pqc_pks, pqc_pk_errs = _collect_claimant_pqc_pubkeys(bundle, entries)
+    errs.extend(pqc_pk_errs)
 
     em_errs, em_notes = validate_epistemic_mass_section(
         bundle.get("epistemic_mass"),
@@ -548,6 +630,27 @@ def verify_bundle_dict(
     )
     errs.extend(em_errs)
     notes.extend(em_notes)
+
+    em_obj = bundle.get("epistemic_mass")
+    if isinstance(em_obj, dict) and isinstance(em_obj.get("m_verifiability"), dict):
+        verif_obj = em_obj["m_verifiability"]
+        verif_state = str(verif_obj.get("state") or "").strip().upper()
+        if verif_state != VerifiabilityState.UNVERIFIED.value:
+            from .pqc_core import validate_pqc_verifiability_evidence
+
+            eff_v_target = str(
+                b_digest or verif_obj.get("bundle_digest") or c_sha or verif_obj.get("content_sha256") or ""
+            ).strip().lower()
+            pqc_em_errs = validate_pqc_verifiability_evidence(
+                verif_state,
+                verif_obj,
+                claimant_pqc_pubkeys=claimant_pqc_pks,
+                eff_target_digest=eff_v_target,
+                require_pqc=require_pqc,
+            )
+            for p_err in pqc_em_errs:
+                if p_err not in errs:
+                    errs.append(p_err)
 
     sigs_raw = bundle.get("signatures")
     if isinstance(sigs_raw, dict) and not entries and sigs_raw.get("bundle_digest"):
@@ -566,7 +669,13 @@ def verify_bundle_dict(
         errs.append("epistemic_mass_status=LEGACY_NONCANONICAL (--require-canonical-mass enabled)")
 
     if not entries:
-        if require_signature or require_envelope_signature:
+        if require_pqc:
+            from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+            errs.append(
+                f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: unsigned bundle rejected (--require-pqc requires {BUNDLE_SIG_SCHEME_V2})"
+            )
+        elif require_signature or require_envelope_signature:
             errs.append("missing BIP-340 Schnorr signature (--require-signature enabled)")
         else:
             notes.append("bundle unsigned")
@@ -574,10 +683,13 @@ def verify_bundle_dict(
         from .crypto_core import verify_schnorr
 
         envelope_msg: Optional[bytes]
+        envelope_msg_v2: Optional[bytes]
         try:
             envelope_msg = canonical_bundle_signing_bytes(bundle)
+            envelope_msg_v2 = canonical_bundle_signing_bytes_v2(bundle)
         except (ValueError, TypeError):
             envelope_msg = None
+            envelope_msg_v2 = None
         legacy_msg = c_sha.encode("utf-8")
         for idx, e in enumerate(entries):
             claimed_bd = str(e.get("bundle_digest") or "").strip().lower()
@@ -592,12 +704,73 @@ def verify_bundle_dict(
                 errs.append(f"signatures[{idx}]: missing public key (identity.pubkey_xonly / identity.taproot_xonly)")
                 continue
             scheme = e.get("scheme") or ""
+            if scheme == BUNDLE_SIG_SCHEME_V2:
+                from .pqc_core import (
+                    PQC_BACKEND_UNAVAILABLE,
+                    get_pqc_backend,
+                    validate_pqc_alg,
+                    validate_pqc_pubkey_hex,
+                    validate_pqc_sig_b64,
+                )
+
+                if envelope_msg_v2 is None:
+                    errs.append(f"signatures[{idx}]: cannot serialize canonical v2 envelope for signature verification")
+                    continue
+                alg_err = validate_pqc_alg(e.get("pqc_alg"))
+                pqc_pk_bytes, pqc_pk_err = validate_pqc_pubkey_hex(e.get("pqc_pubkey"))
+                pqc_sig_bytes, pqc_sig_err = validate_pqc_sig_b64(e.get("pqc_sig"))
+                if alg_err or pqc_pk_err or pqc_sig_err:
+                    for sub_err in (alg_err, pqc_pk_err, pqc_sig_err):
+                        if sub_err:
+                            errs.append(f"signatures[{idx}]: {sub_err}")
+                    continue
+                try:
+                    ok_bip = verify_schnorr(bytes.fromhex(e["pubkey"]), envelope_msg_v2, bytes.fromhex(e["sig"]))
+                except Exception as exc:
+                    errs.append(f"signatures[{idx}]: invalid BIP-340 format ({exc})")
+                    ok_bip = False
+                else:
+                    if not ok_bip:
+                        errs.append(f"signatures[{idx}]: BIP-340 Schnorr signature INVALID")
+                backend = get_pqc_backend()
+                if backend is None:
+                    errs.append(
+                        f"signatures[{idx}]: {PQC_BACKEND_UNAVAILABLE} — "
+                        "cannot verify veritas/bundle-sig/v2 without NIST FIPS 205 backend"
+                    )
+                    continue
+                ok_pqc = bool(pqc_pk_bytes is not None and pqc_sig_bytes is not None and backend.verify(pqc_pk_bytes, envelope_msg_v2, pqc_sig_bytes))
+                if not ok_pqc:
+                    errs.append(f"signatures[{idx}]: SLH-DSA-SHA2-128s signature INVALID")
+                if ok_bip and ok_pqc:
+                    notes.append(
+                        f"signatures[{idx}]: Hybrid BIP-340 + SLH-DSA-SHA2-128s signature OK "
+                        f"({BUNDLE_SIG_SCHEME_V2}, {e['pubkey'][:16]}...)"
+                    )
+                continue
+
             if scheme == BUNDLE_SIG_SCHEME_V1:
+                if require_pqc:
+                    from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+                    errs.append(
+                        f"signatures[{idx}]: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
+                        f"legacy v1 signature rejected (--require-pqc requires {BUNDLE_SIG_SCHEME_V2})"
+                    )
+                    continue
                 if envelope_msg is None:
                     errs.append(f"signatures[{idx}]: cannot serialize canonical envelope for signature verification")
                     continue
                 message = envelope_msg
             elif scheme == "":
+                if require_pqc:
+                    from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+                    errs.append(
+                        f"signatures[{idx}]: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
+                        f"legacy content-hash-only signature rejected (--require-pqc requires {BUNDLE_SIG_SCHEME_V2})"
+                    )
+                    continue
                 if require_envelope_signature:
                     errs.append(
                         f"signatures[{idx}]: legacy content-hash-only signature rejected "
@@ -641,6 +814,11 @@ def main(argv=None) -> int:
         help="Fail unless signed with full-envelope veritas/bundle-sig/v1 scheme",
     )
     p.add_argument("--require-canonical-mass", action="store_true", help="Fail if epistemic_mass is LEGACY_NONCANONICAL")
+    p.add_argument(
+        "--require-pqc",
+        action="store_true",
+        help="Require hybrid post-quantum veritas/bundle-sig/v2 (BIP-340 + SLH-DSA-SHA2-128s); reject v1 downgrade",
+    )
     args = p.parse_args(argv)
 
     try:
@@ -656,6 +834,7 @@ def main(argv=None) -> int:
         require_signature=args.require_signature,
         require_canonical_mass=args.require_canonical_mass,
         require_envelope_signature=args.require_envelope_signature,
+        require_pqc=args.require_pqc,
     )
     em_status = classify_epistemic_mass(bundle)
     if errs:

@@ -86,6 +86,14 @@ _EVIDENCE_EXTRA_KEYS = (
     "challenge_bond_sats",
     "bundle_digest",
     "content_sha256",
+    "attestation_scheme",
+    "pqc_alg",
+    "verifier_pqc_pubkeys",
+    "verifier_pqc_sigs",
+    "quorum_pqc_pubkeys",
+    "quorum_pqc_sigs",
+    "challenger_pqc_pubkey",
+    "challenger_pqc_sig",
 )
 
 

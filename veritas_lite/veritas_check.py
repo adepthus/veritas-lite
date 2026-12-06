@@ -25,10 +25,13 @@ from ._json_strict import strict_json_load_file
 from .crypto_core import verify_schnorr
 from .veritas_ai_bundle import (
     BUNDLE_SIG_SCHEME_V1,
+    BUNDLE_SIG_SCHEME_V2,
     canonical_bundle_signing_bytes,
+    canonical_bundle_signing_bytes_v2,
     compute_bundle_digest,
 )
 from .veritas_ai_verify import (
+    _collect_claimant_pqc_pubkeys,
     _signature_entries,
     resolve_identity_pubkey,
     validate_epistemic_mass_section,
@@ -163,11 +166,16 @@ def _self_certified(doc: Doc) -> bool:
     if state not in _SETTLED and state != "CHALLENGED":
         return False
     claimant_pks, _ = _collect_claimant_pubkeys(doc)
+    claimant_pqc_pks, _ = _collect_claimant_pqc_pubkeys(doc)
+    claimant_pqc_set = set(claimant_pqc_pks)
     if not claimant_pks:
         return True
     if state == "CHALLENGED":
         chal_pk = _hex64(str(verif.get("challenger_pubkey") or "").strip())
-        return bool(chal_pk and chal_pk in claimant_pks)
+        if chal_pk and chal_pk in claimant_pks:
+            return True
+        chal_pqc = verif.get("challenger_pqc_pubkey")
+        return bool(isinstance(chal_pqc, str) and chal_pqc in claimant_pqc_set)
     raw = verif.get("verifier_pubkeys") if state == "SETTLED_BY_ORACLE" else verif.get("quorum_pubkeys")
     if not isinstance(raw, list) or not raw:
         return False
@@ -176,10 +184,16 @@ def _self_certified(doc: Doc) -> bool:
             pk = _hex64(item.strip())
             if pk and pk in claimant_pks:
                 return True
+    pqc_field = "verifier_pqc_pubkeys" if state == "SETTLED_BY_ORACLE" else "quorum_pqc_pubkeys"
+    raw_pqc = verif.get(pqc_field)
+    if isinstance(raw_pqc, list):
+        for item in raw_pqc:
+            if isinstance(item, str) and item in claimant_pqc_set:
+                return True
     return False
 
 
-def _mass(doc: Doc) -> Reason:
+def _mass(doc: Doc, *, require_pqc: bool = False) -> Reason:
     if _scalar_truth(doc):
         return "SCALAR_TRUTH"
     if "epistemic_mass" not in doc or doc.get("epistemic_mass") is None:
@@ -221,8 +235,28 @@ def _mass(doc: Doc) -> Reason:
         bundle_digest=b_digest,
         content_sha256=c_sha,
     )
+    if not errs and state != "UNVERIFIED":
+        from .pqc_core import validate_pqc_verifiability_evidence
+
+        claimant_pqc_pks, pqc_ident_errs = _collect_claimant_pqc_pubkeys(doc)
+        if pqc_ident_errs:
+            errs.extend(pqc_ident_errs)
+        else:
+            errs.extend(
+                validate_pqc_verifiability_evidence(
+                    state,
+                    verif,
+                    claimant_pqc_pubkeys=claimant_pqc_pks,
+                    eff_target_digest=str(b_digest or verif.get("bundle_digest") or c_sha or "").strip().lower(),
+                    require_pqc=require_pqc,
+                )
+            )
     if errs:
         blob = " ".join(errs)
+        if "PQC_BACKEND_UNAVAILABLE" in blob:
+            return "PQC_BACKEND_UNAVAILABLE"
+        if "PQC_REQUIRED_DOWNGRADE_REJECTED" in blob:
+            return "PQC_REQUIRED_DOWNGRADE_REJECTED"
         if "Anti-Self-Certification" in blob:
             return "SELF_CERTIFIED"
         if "score mismatch" in blob:
@@ -306,16 +340,19 @@ def _l1(doc: Doc) -> Reason:
     return None
 
 
-def _signature(doc: Doc, content_sha256: str) -> Reason:
+def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> Reason:
     ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else {}
     ident_pub, ident_errs = resolve_identity_pubkey(ident)
     if ident_errs:
         return "SIGNATURE"
+    _, pqc_ident_errs = _collect_claimant_pqc_pubkeys(doc)
+    if pqc_ident_errs:
+        return "SIGNATURE"
     if "signatures" not in doc or doc.get("signatures") is None:
-        return None
+        return "PQC_REQUIRED_DOWNGRADE_REJECTED" if require_pqc else None
     sigs = doc.get("signatures")
     if sigs == {}:
-        return None
+        return "PQC_REQUIRED_DOWNGRADE_REJECTED" if require_pqc else None
     if not isinstance(sigs, dict):
         return "SCHEMA"
     sig_pub = str(sigs.get("pubkey") or "").strip().lower()
@@ -335,12 +372,45 @@ def _signature(doc: Doc, content_sha256: str) -> Reason:
     if not isinstance(pub, str) or not _HEX64.match(pub):
         return "SIGNATURE"
     scheme = str(sigs.get("scheme") or "").strip()
+    if scheme == BUNDLE_SIG_SCHEME_V2:
+        from .pqc_core import (
+            get_pqc_backend,
+            validate_pqc_alg,
+            validate_pqc_pubkey_hex,
+            validate_pqc_sig_b64,
+        )
+
+        pqc_alg_err = validate_pqc_alg(sigs.get("pqc_alg"))
+        raw_pqc_pk = sigs.get("pqc_pubkey") if "pqc_pubkey" in sigs else ident.get("pqc_pubkey")
+        pqc_pk_b, pqc_pk_err = validate_pqc_pubkey_hex(raw_pqc_pk)
+        pqc_sig_b, pqc_sig_err = validate_pqc_sig_b64(sigs.get("pqc_sig"))
+        if pqc_alg_err or pqc_pk_err or pqc_sig_err or pqc_pk_b is None or pqc_sig_b is None:
+            return "SIGNATURE"
+        try:
+            msg_v2 = canonical_bundle_signing_bytes_v2(doc)
+        except (ValueError, TypeError):
+            return "SCHEMA"
+        backend = get_pqc_backend()
+        if backend is None:
+            return "PQC_BACKEND_UNAVAILABLE"
+        try:
+            ok_bip = verify_schnorr(bytes.fromhex(pub), msg_v2, bytes.fromhex(sig_hex))
+        except Exception:
+            return "SIGNATURE"
+        if not ok_bip:
+            return "SIGNATURE"
+        return None if backend.verify(pqc_pk_b, msg_v2, pqc_sig_b) else "SIGNATURE"
+
     if scheme == BUNDLE_SIG_SCHEME_V1:
+        if require_pqc:
+            return "PQC_REQUIRED_DOWNGRADE_REJECTED"
         try:
             msg = canonical_bundle_signing_bytes(doc)
         except (ValueError, TypeError):
             return "SCHEMA"
     elif scheme == "":
+        if require_pqc:
+            return "PQC_REQUIRED_DOWNGRADE_REJECTED"
         msg = content_sha256.encode("utf-8")
     else:
         return "SIGNATURE"
@@ -355,7 +425,7 @@ def _signature(doc: Doc, content_sha256: str) -> Reason:
     return None if ok else "SIGNATURE"
 
 
-def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
+def check_document(doc: Any, *, require_pqc: bool = False) -> Tuple[bool, Optional[str]]:
     """Return (True, None) on pass or (False, reason_token) on fail."""
     if not isinstance(doc, dict):
         return False, "SCHEMA"
@@ -364,7 +434,7 @@ def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
     reason = _identify(doc)
     if reason:
         return False, reason
-    reason = _mass(doc)
+    reason = _mass(doc, require_pqc=require_pqc)
     if reason:
         return False, reason
     fields = _seal_block(doc)
@@ -379,20 +449,20 @@ def check_document(doc: Any) -> Tuple[bool, Optional[str]]:
     reason = _l1(doc)
     if reason:
         return False, reason
-    reason = _signature(doc, fields["sha"])
+    reason = _signature(doc, fields["sha"], require_pqc=require_pqc)
     if reason:
         return False, reason
     return True, None
 
 
-def check_file(path: str) -> Tuple[bool, Optional[str]]:
+def check_file(path: str, *, require_pqc: bool = False) -> Tuple[bool, Optional[str]]:
     if not os.path.isfile(path):
         return False, "USAGE"
     try:
         doc = strict_json_load_file(path)
     except Exception:
         return False, "SCHEMA"
-    return check_document(doc)
+    return check_document(doc, require_pqc=require_pqc)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -401,6 +471,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if "--legacy-pl-check" in args:
         legacy_pl = True
         args.remove("--legacy-pl-check")
+    require_pqc = False
+    if "--require-pqc" in args:
+        require_pqc = True
+        args.remove("--require-pqc")
 
     ok_token = b"zgodne\n" if legacy_pl else b"OK\n"
     fail_token = b"niezgodne\n" if legacy_pl else b"FAIL\n"
@@ -410,7 +484,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         _err("USAGE")
         return 1
 
-    ok, reason = check_file(args[0])
+    ok, reason = check_file(args[0], require_pqc=require_pqc)
     if ok:
         _out(ok_token)
         return 0

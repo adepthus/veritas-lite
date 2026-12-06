@@ -1,0 +1,684 @@
+# -*- coding: utf-8 -*-
+"""Post-Quantum Hash-Based Signature Layer (`SLH-DSA-SHA2-128s`, NIST FIPS 205).
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+
+Design invariants:
+  - Strict lazy loading: importing `veritas_lite` or `pqc_core` MUST NOT import
+    optional third-party PQC libraries (`pqcrypto`, `Crypto`) at module import time.
+  - Pure FIPS 205 mode (`ctx = b""`, domain separator 0x00 0x00) for future wire
+    interoperability across `pqcrypto`, `pycryptodome`, OpenSSL 3.5+, and Rust.
+  - Strict fail-closed input validation BEFORE calling any backend.
+  - Dual Anti-Self-Certification (OR, never AND) across both BIP-340 and PQC keys.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import re
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Set, Tuple
+
+PQC_ALG_SLH_DSA_SHA2_128S = "SLH-DSA-SHA2-128s"
+PQC_PUBKEY_BYTES = 32
+PQC_PRIVKEY_BYTES = 64
+PQC_SIG_BYTES = 7856
+PQC_SIG_B64_LEN = 10476  # len(base64.b64encode(b"\x00" * 7856))
+
+BUNDLE_SIG_SCHEME_V2 = "veritas/bundle-sig/v2"
+SETTLEMENT_ATTESTATION_SCHEME_V2 = "veritas/settle/v2"
+CHALLENGE_ATTESTATION_SCHEME_V2 = "veritas/challenge/v2"
+
+PQC_REQUIRED_DOWNGRADE_REJECTED = "PQC_REQUIRED_DOWNGRADE_REJECTED"
+PQC_BACKEND_UNAVAILABLE = "PQC_BACKEND_UNAVAILABLE"
+
+# Strictly lowercase 64-hex (no uppercase, no leading/trailing whitespace).
+_LOWER_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class PqcBackendUnavailableError(RuntimeError):
+    """Raised fail-closed when a PQC operation or v2 signature lacks a PQC backend."""
+
+
+class PqcBackend(Protocol):
+    """Provider-neutral NIST FIPS 205 SLH-DSA-SHA2-128s backend interface."""
+
+    name: str
+    algorithm: str
+
+    def keygen(self) -> Tuple[bytes, bytes]:
+        """Return (public_key_32B, secret_key_64B)."""
+        ...
+
+    def sign(self, secret_key: bytes, message: bytes) -> bytes:
+        """Sign message in pure FIPS 205 mode with ctx = b''. Returns 7856-byte signature."""
+        ...
+
+    def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
+        """Verify pure FIPS 205 signature (ctx = b''). Never raises on bad signatures."""
+        ...
+
+
+class PqCryptoBackend:
+    """Preferred lightweight FIPS 205 backend via `pqcrypto` (Apache-2.0)."""
+
+    name = "pqcrypto"
+    algorithm = PQC_ALG_SLH_DSA_SHA2_128S
+
+    @staticmethod
+    def _mod():
+        from pqcrypto.sign import slh_dsa_sha2_128s
+
+        return slh_dsa_sha2_128s
+
+    def keygen(self) -> Tuple[bytes, bytes]:
+        mod = self._mod()
+        pk, sk = mod.keygen()
+        pk_b, sk_b = bytes(pk), bytes(sk)
+        if len(pk_b) != PQC_PUBKEY_BYTES or len(sk_b) != PQC_PRIVKEY_BYTES:
+            raise ValueError("pqcrypto returned unexpected SLH-DSA-SHA2-128s key lengths")
+        return pk_b, sk_b
+
+    def sign(self, secret_key: bytes, message: bytes) -> bytes:
+        _check_raw_sk(secret_key)
+        _check_message_bytes(message)
+        mod = self._mod()
+        sig = bytes(mod.sign(bytes(secret_key), bytes(message), b""))
+        if len(sig) != PQC_SIG_BYTES:
+            raise ValueError(f"pqcrypto returned {len(sig)} signature bytes, expected {PQC_SIG_BYTES}")
+        return sig
+
+    def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
+        _check_raw_pk(public_key)
+        _check_message_bytes(message)
+        if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
+            return False
+        mod = self._mod()
+        try:
+            mod.verify(bytes(public_key), bytes(message), bytes(signature), b"")
+            return True
+        except (ValueError, TypeError):
+            return False
+
+
+class PyCryptodomeBackend:
+    """Fallback FIPS 205 backend via `pycryptodome>=4.7.0` (`Crypto.Signature.slhdsa`)."""
+
+    name = "pycryptodome"
+    algorithm = PQC_ALG_SLH_DSA_SHA2_128S
+
+    @staticmethod
+    def _mods():
+        from Crypto.PublicKey import SLHDSA
+        from Crypto.Signature import slhdsa
+
+        return SLHDSA, slhdsa
+
+    def keygen(self) -> Tuple[bytes, bytes]:
+        SLHDSA, _ = self._mods()
+        sk_obj = SLHDSA.generate(param_set=SLHDSA.ParamSet.SLH_DSA_SHA2_128s)
+        pk_obj = sk_obj.public_key()
+        pk_raw = bytes(pk_obj.export_key(format="raw"))
+        sk_raw = bytes(sk_obj.export_key(format="raw"))
+        if len(pk_raw) != PQC_PUBKEY_BYTES or len(sk_raw) != PQC_PRIVKEY_BYTES:
+            raise ValueError("pycryptodome returned unexpected SLH-DSA-SHA2-128s key lengths")
+        return pk_raw, sk_raw
+
+    def sign(self, secret_key: bytes, message: bytes) -> bytes:
+        _check_raw_sk(secret_key)
+        _check_message_bytes(message)
+        SLHDSA, slhdsa = self._mods()
+        sk_obj = SLHDSA.import_key(bytes(secret_key), param_set=SLHDSA.ParamSet.SLH_DSA_SHA2_128s)
+        sig = bytes(slhdsa.new(sk_obj, context=b"").sign(bytes(message)))
+        if len(sig) != PQC_SIG_BYTES:
+            raise ValueError(f"pycryptodome returned {len(sig)} signature bytes, expected {PQC_SIG_BYTES}")
+        return sig
+
+    def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
+        _check_raw_pk(public_key)
+        _check_message_bytes(message)
+        if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
+            return False
+        SLHDSA, slhdsa = self._mods()
+        try:
+            pk_obj = SLHDSA.import_key(bytes(public_key), param_set=SLHDSA.ParamSet.SLH_DSA_SHA2_128s)
+            slhdsa.new(pk_obj, context=b"").verify(bytes(message), bytes(signature))
+            return True
+        except (ValueError, TypeError):
+            return False
+
+
+def _check_raw_pk(public_key: Any) -> bytes:
+    if not isinstance(public_key, (bytes, bytearray, memoryview)):
+        raise TypeError(f"PQC public_key must be bytes, got {type(public_key).__name__}")
+    raw = bytes(public_key)
+    if len(raw) != PQC_PUBKEY_BYTES:
+        raise ValueError(f"Expected {PQC_PUBKEY_BYTES}-byte SLH-DSA-SHA2-128s public key, got {len(raw)}")
+    return raw
+
+
+def _check_raw_sk(secret_key: Any) -> bytes:
+    if not isinstance(secret_key, (bytes, bytearray, memoryview)):
+        raise TypeError(f"PQC secret_key must be bytes, got {type(secret_key).__name__}")
+    raw = bytes(secret_key)
+    if len(raw) != PQC_PRIVKEY_BYTES:
+        raise ValueError(f"Expected {PQC_PRIVKEY_BYTES}-byte SLH-DSA-SHA2-128s secret key, got {len(raw)}")
+    return raw
+
+
+def _check_message_bytes(message: Any) -> bytes:
+    if not isinstance(message, (bytes, bytearray, memoryview)):
+        raise TypeError(f"message must be bytes, got {type(message).__name__}")
+    return bytes(message)
+
+
+def _probe_pqcrypto() -> Optional[PqcBackend]:
+    try:
+        from pqcrypto.sign import slh_dsa_sha2_128s  # noqa: F401
+        return PqCryptoBackend()
+    except ImportError:
+        return None
+
+
+def _probe_pycryptodome() -> Optional[PqcBackend]:
+    try:
+        from Crypto.PublicKey import SLHDSA  # noqa: F401
+        from Crypto.Signature import slhdsa  # noqa: F401
+        if not hasattr(SLHDSA, "ParamSet") or not hasattr(SLHDSA.ParamSet, "SLH_DSA_SHA2_128s"):
+            return None
+        return PyCryptodomeBackend()
+    except ImportError:
+        return None
+
+
+def get_pqc_backend(preferred: Optional[str] = None) -> Optional[PqcBackend]:
+    """Return an available NIST FIPS 205 PQC backend (`pqcrypto` or `pycryptodome`), or `None`.
+
+    All imports are performed lazily here and NEVER at module import time.
+    """
+    if preferred is not None:
+        choice = str(preferred).strip().lower()
+        if choice == "pqcrypto":
+            return _probe_pqcrypto()
+        if choice == "pycryptodome":
+            return _probe_pycryptodome()
+        raise ValueError(f"Unknown PQC backend preference: {preferred!r}")
+
+    backend = _probe_pqcrypto()
+    if backend is not None:
+        return backend
+    return _probe_pycryptodome()
+
+
+def require_pqc_backend(preferred: Optional[str] = None) -> PqcBackend:
+    """Return an active PqcBackend or fail closed with PqcBackendUnavailableError."""
+    backend = get_pqc_backend(preferred=preferred)
+    if backend is None:
+        raise PqcBackendUnavailableError(
+            f"{PQC_BACKEND_UNAVAILABLE}: NIST FIPS 205 backend is not installed "
+            "(install optional extra: pip install \"veritas-lite[pqc]\")"
+        )
+    return backend
+
+
+# ─── Strict Fail-Closed Input Validators (Run BEFORE Backend Calls) ──
+def validate_pqc_alg(alg: Any) -> Optional[str]:
+    """Return an error string if `alg` is not exactly `'SLH-DSA-SHA2-128s'`."""
+    if not isinstance(alg, str) or alg != PQC_ALG_SLH_DSA_SHA2_128S:
+        return f"pqc_alg must be exactly {PQC_ALG_SLH_DSA_SHA2_128S!r} (got {alg!r})"
+    return None
+
+
+def validate_pqc_pubkey_hex(val: Any) -> Tuple[Optional[bytes], Optional[str]]:
+    """Require strictly 64 lowercase hex chars (32 bytes, zero whitespace)."""
+    if not isinstance(val, str) or not _LOWER_HEX64_RE.fullmatch(val):
+        return None, "pqc_pubkey must be strictly 64 lowercase hex characters (32 bytes)"
+    return bytes.fromhex(val), None
+
+
+def validate_pqc_sig_b64(val: Any) -> Tuple[Optional[bytes], Optional[str]]:
+    """Require strictly canonical whitespace-free base64 decoding to 7,856 bytes."""
+    if not isinstance(val, str) or not val or not val.isascii():
+        return None, "pqc_sig must be a non-empty canonical ASCII base64 string"
+    if any(ch.isspace() for ch in val):
+        return None, "pqc_sig must not contain whitespace"
+    if len(val) != PQC_SIG_B64_LEN:
+        return None, f"pqc_sig base64 length must be {PQC_SIG_B64_LEN} chars (got {len(val)})"
+    try:
+        raw = base64.b64decode(val.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        return None, f"pqc_sig is not valid canonical base64 ({exc})"
+    if len(raw) != PQC_SIG_BYTES:
+        return None, f"pqc_sig must decode to {PQC_SIG_BYTES} bytes (got {len(raw)})"
+    if base64.b64encode(raw).decode("ascii") != val:
+        return None, "pqc_sig failed canonical base64 round-trip (non-canonical padding bits)"
+    return raw, None
+
+
+def encode_pqc_sig_b64(signature: bytes) -> str:
+    """Encode a 7,856-byte SLH-DSA-SHA2-128s signature as canonical base64."""
+    if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
+        raise ValueError(f"Expected {PQC_SIG_BYTES}-byte SLH-DSA-SHA2-128s signature")
+    return base64.b64encode(bytes(signature)).decode("ascii")
+
+
+# ─── High-Level Lazy Keygen / Sign / Verify ───────────────────────────
+def generate_pqc_keypair() -> Dict[str, str]:
+    """Generate a NIST FIPS 205 SLH-DSA-SHA2-128s keypair (stateless, returns hex)."""
+    backend = require_pqc_backend()
+    pk, sk = backend.keygen()
+    return {
+        "pqc_alg": PQC_ALG_SLH_DSA_SHA2_128S,
+        "pqc_pubkey": pk.hex(),
+        "pqc_privkey_hex": sk.hex(),
+        "backend": backend.name,
+    }
+
+
+def sign_slh_dsa(secret_key: bytes, message: bytes) -> bytes:
+    """Sign `message` using SLH-DSA-SHA2-128s (pure FIPS 205, ctx=b'')."""
+    sk = _check_raw_sk(secret_key)
+    msg = _check_message_bytes(message)
+    backend = require_pqc_backend()
+    return backend.sign(sk, msg)
+
+
+def verify_slh_dsa(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """Verify SLH-DSA-SHA2-128s signature (pure FIPS 205, ctx=b''). Fail closed if no backend."""
+    pk = _check_raw_pk(public_key)
+    msg = _check_message_bytes(message)
+    if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
+        return False
+    backend = require_pqc_backend()
+    return bool(backend.verify(pk, msg, bytes(signature)))
+
+
+# ─── Canonical Domain-Separated v2 Preimages ──────────────────────────
+def canonical_bundle_signing_bytes_v2_from_digest(bundle_digest: str) -> bytes:
+    """Return exact 53-byte preimage: `b'veritas/bundle-sig/v2' + bytes.fromhex(bundle_digest)`."""
+    pk_bytes, err = validate_pqc_pubkey_hex(bundle_digest)
+    if err or pk_bytes is None:
+        raise ValueError(f"bundle_digest must be strictly 64 lowercase hex characters: {err}")
+    return BUNDLE_SIG_SCHEME_V2.encode("ascii") + pk_bytes
+
+
+def canonical_challenge_message_v2(target_digest: str, challenge_ref: str) -> bytes:
+    """Domain-separated canonical message for hybrid v2 CHALLENGED attestations."""
+    payload = {
+        "target_digest": str(target_digest or "").strip().lower(),
+        "challenge_ref": str(challenge_ref or "").strip(),
+    }
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return f"{CHALLENGE_ATTESTATION_SCHEME_V2}\n{body}".encode("utf-8")
+
+
+def canonical_settlement_message_v2(
+    state: str,
+    target_digest: str,
+    mechanism: str,
+    evidence_ref: str,
+    resolution_hash: str = "",
+    window_blocks: Optional[int] = None,
+) -> bytes:
+    """Domain-separated canonical message for hybrid v2 SETTLED_* attestations."""
+    eff_window: Optional[int]
+    if window_blocks is not None and not isinstance(window_blocks, bool):
+        eff_window = int(window_blocks)
+    else:
+        eff_window = None
+    payload: Dict[str, Any] = {
+        "state": str(state or "").strip().upper(),
+        "target_digest": str(target_digest or "").strip().lower(),
+        "mechanism": str(mechanism or "").strip(),
+        "evidence_ref": str(evidence_ref or "").strip(),
+        "resolution_hash": str(resolution_hash or "").strip().lower(),
+        "window_blocks": eff_window,
+    }
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return f"{SETTLEMENT_ATTESTATION_SCHEME_V2}\n{body}".encode("utf-8")
+
+
+# ─── Hybrid v2 Attestation Signing & Verification ─────────────────────
+def evidence_has_pqc_fields(ev: Dict[str, Any]) -> bool:
+    """Return True if verifiability evidence declares v2 scheme or any PQC attestation field."""
+    scheme = str(ev.get("attestation_scheme") or "").strip()
+    if scheme in (SETTLEMENT_ATTESTATION_SCHEME_V2, CHALLENGE_ATTESTATION_SCHEME_V2):
+        return True
+    pqc_keys = (
+        "pqc_alg",
+        "verifier_pqc_pubkeys",
+        "verifier_pqc_sigs",
+        "quorum_pqc_pubkeys",
+        "quorum_pqc_sigs",
+        "challenger_pqc_pubkey",
+        "challenger_pqc_sig",
+    )
+    return any(k in ev and ev.get(k) is not None for k in pqc_keys)
+
+
+def sign_challenge_evidence_v2(
+    challenger_privkey: bytes,
+    challenger_pqc_privkey: bytes,
+    *,
+    challenger_pqc_pubkey: Optional[str] = None,
+    bundle_digest: Optional[str] = None,
+    content_sha256: Optional[str] = None,
+    challenge_txid: str = "",
+    counter_seal_id: str = "",
+    challenge_bond_sats: int = 0,
+) -> Dict[str, Any]:
+    """Create a hybrid BIP-340 + SLH-DSA-SHA2-128s CHALLENGED evidence payload."""
+    from .crypto_core import sign_schnorr, xonly_pubkey_from_privkey
+    from ._engine.constants import _has_control_chars, _is_hex64
+
+    if _has_control_chars(challenge_txid) or _has_control_chars(counter_seal_id):
+        raise ValueError("challenge_txid and counter_seal_id must not contain control characters")
+    ref = str(challenge_txid or counter_seal_id or "").strip()
+    if not ref:
+        raise ValueError("challenge_txid or counter_seal_id is required")
+    target = str(bundle_digest or content_sha256 or "").strip().lower()
+    if not _is_hex64(target):
+        raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
+
+    sk_pqc = _check_raw_sk(challenger_pqc_privkey)
+    pqc_pub_hex = str(challenger_pqc_pubkey or sk_pqc[32:].hex())
+    _, pk_err = validate_pqc_pubkey_hex(pqc_pub_hex)
+    if pk_err:
+        raise ValueError(f"Invalid challenger_pqc_pubkey: {pk_err}")
+
+    pub_hex = xonly_pubkey_from_privkey(challenger_privkey).hex()
+    msg_v1 = (
+        f"veritas/challenge/v1\n"
+        + json.dumps({"target_digest": target, "challenge_ref": ref}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    ).encode("utf-8")
+    msg_v2 = canonical_challenge_message_v2(target, ref)
+
+    sig_v1 = sign_schnorr(challenger_privkey, msg_v1).hex()
+    sig_pqc = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
+
+    out: Dict[str, Any] = {
+        "attestation_scheme": CHALLENGE_ATTESTATION_SCHEME_V2,
+        "pqc_alg": PQC_ALG_SLH_DSA_SHA2_128S,
+        "challenger_pubkey": pub_hex,
+        "challenger_sig": sig_v1,
+        "challenger_pqc_pubkey": pqc_pub_hex,
+        "challenger_pqc_sig": sig_pqc,
+    }
+    if bundle_digest:
+        out["bundle_digest"] = target
+    else:
+        out["content_sha256"] = target
+    if challenge_txid:
+        out["challenge_txid"] = challenge_txid.strip()
+    if counter_seal_id:
+        out["counter_seal_id"] = counter_seal_id.strip()
+    if challenge_bond_sats > 0:
+        out["challenge_bond_sats"] = int(challenge_bond_sats)
+    return out
+
+
+def sign_settlement_evidence_v2(
+    state: str,
+    *,
+    bundle_digest: Optional[str] = None,
+    content_sha256: Optional[str] = None,
+    mechanism: str,
+    evidence_ref: str,
+    signer_privkeys: Sequence[bytes],
+    pqc_signer_privkeys: Sequence[bytes],
+    pqc_signer_pubkeys: Optional[Sequence[str]] = None,
+    resolution_hash: str = "",
+    window_blocks: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Create a hybrid BIP-340 + SLH-DSA-SHA2-128s SETTLED_* evidence payload."""
+    from .crypto_core import sign_schnorr, xonly_pubkey_from_privkey
+    from ._engine.attestation import canonical_settlement_message
+    from ._engine.constants import (
+        MIN_CONSENSUS_WINDOW_BLOCKS,
+        SETTLED_VERIFIABILITY_STATES,
+        VerifiabilityState,
+        _has_control_chars,
+        _is_hex64,
+    )
+
+    st = str(state or "").strip().upper()
+    if st not in SETTLED_VERIFIABILITY_STATES:
+        raise ValueError(f"Unsupported settlement state: {st!r}")
+    if _has_control_chars(evidence_ref):
+        raise ValueError("evidence_ref must not contain control characters")
+    target = str(bundle_digest or content_sha256 or "").strip().lower()
+    if not _is_hex64(target):
+        raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
+    if not signer_privkeys or len(signer_privkeys) != len(pqc_signer_privkeys):
+        raise ValueError("signer_privkeys and pqc_signer_privkeys must be non-empty and have equal length")
+
+    eff_window: Optional[int] = None
+    if st == VerifiabilityState.SETTLED_BY_CONSENSUS.value:
+        if isinstance(window_blocks, bool):
+            raise ValueError("window_blocks must be an integer, not bool")
+        eff_window = int(MIN_CONSENSUS_WINDOW_BLOCKS if window_blocks is None else window_blocks)
+
+    msg_v1 = canonical_settlement_message(
+        st, target, mechanism, evidence_ref, resolution_hash, window_blocks=eff_window
+    )
+    msg_v2 = canonical_settlement_message_v2(
+        st, target, mechanism, evidence_ref, resolution_hash, window_blocks=eff_window
+    )
+
+    pubkeys: List[str] = []
+    sigs: Dict[str, str] = {}
+    for pk_bytes in signer_privkeys:
+        pub_hex = xonly_pubkey_from_privkey(pk_bytes).hex()
+        pubkeys.append(pub_hex)
+        sigs[pub_hex] = sign_schnorr(pk_bytes, msg_v1).hex()
+
+    pqc_pubkeys: List[str] = []
+    pqc_sigs: Dict[str, str] = {}
+    for idx, sk_pqc_raw in enumerate(pqc_signer_privkeys):
+        sk_pqc = _check_raw_sk(sk_pqc_raw)
+        if pqc_signer_pubkeys is not None:
+            pqc_pub = str(pqc_signer_pubkeys[idx])
+        else:
+            # FIPS 205 SK layout: SK.seed || SK.prf || PK.seed || PK.root (last 32 B = PK)
+            pqc_pub = sk_pqc[32:].hex()
+        _, pk_err = validate_pqc_pubkey_hex(pqc_pub)
+        if pk_err:
+            raise ValueError(f"Invalid PQC signer pubkey at index {idx}: {pk_err}")
+        pqc_pubkeys.append(pqc_pub)
+        pqc_sigs[pqc_pub] = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
+
+    digest_field = {"bundle_digest": target} if bundle_digest else {"content_sha256": target}
+    if st == VerifiabilityState.SETTLED_BY_ORACLE.value:
+        return {
+            **digest_field,
+            "attestation_scheme": SETTLEMENT_ATTESTATION_SCHEME_V2,
+            "pqc_alg": PQC_ALG_SLH_DSA_SHA2_128S,
+            "mechanism": mechanism,
+            "evidence_ref": evidence_ref,
+            "resolution_hash": resolution_hash,
+            "verifier_pubkeys": pubkeys,
+            "verifier_sigs": sigs,
+            "verifier_pqc_pubkeys": pqc_pubkeys,
+            "verifier_pqc_sigs": pqc_sigs,
+        }
+    return {
+        **digest_field,
+        "attestation_scheme": SETTLEMENT_ATTESTATION_SCHEME_V2,
+        "pqc_alg": PQC_ALG_SLH_DSA_SHA2_128S,
+        "mechanism": mechanism,
+        "evidence_ref": evidence_ref,
+        "window_blocks": eff_window,
+        "quorum_pubkeys": pubkeys,
+        "quorum_sigs": sigs,
+        "quorum_pqc_pubkeys": pqc_pubkeys,
+        "quorum_pqc_sigs": pqc_sigs,
+    }
+
+
+def _check_claimant_pqc_overlap(
+    raw_pks: Any,
+    *,
+    field_name: str,
+    state: str,
+    claimant_pqc_set: Set[str],
+    errs: List[str],
+) -> List[str]:
+    """Validate 64-lowercase-hex PQC pubkeys and fail-closed on claimant overlap."""
+    if not isinstance(raw_pks, (list, tuple)) or not raw_pks:
+        errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires non-empty '{field_name}'")
+        return []
+    unique_pks: List[str] = []
+    seen: Set[str] = set()
+    for item in raw_pks:
+        _, pk_err = validate_pqc_pubkey_hex(item)
+        if pk_err:
+            errs.append(f"epistemic_mass.m_verifiability: invalid {field_name} entry ({pk_err})")
+            continue
+        if item in claimant_pqc_set:
+            errs.append(
+                f"epistemic_mass.m_verifiability: Anti-Self-Certification violation — "
+                f"claimant PQC pubkey cannot appear in {field_name} for {state}"
+            )
+            continue
+        if item not in seen:
+            seen.add(item)
+            unique_pks.append(item)
+    return unique_pks
+
+
+def validate_pqc_verifiability_evidence(
+    target_state: str,
+    ev: Dict[str, Any],
+    *,
+    claimant_pqc_pubkeys: Sequence[str],
+    eff_target_digest: str,
+    require_pqc: bool = False,
+) -> List[str]:
+    """Validate hybrid SLH-DSA attestation fields & Dual Anti-Self-Certification (OR)."""
+    errs: List[str] = []
+    state = str(target_state or "").strip().upper()
+    has_pqc = evidence_has_pqc_fields(ev)
+    if not has_pqc:
+        if require_pqc and state in ("CHALLENGED", "SETTLED_BY_ORACLE", "SETTLED_BY_CONSENSUS"):
+            errs.append(
+                f"epistemic_mass.m_verifiability: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
+                f"{state} requires hybrid PQC attestation under require_pqc=True"
+            )
+        return errs
+
+    claimant_pqc_set = {
+        str(pk) for pk in claimant_pqc_pubkeys if validate_pqc_pubkey_hex(pk)[1] is None
+    }
+    ev_claimant_pqc = ev.get("claimant_pqc_pubkey")
+    if ev_claimant_pqc is not None and validate_pqc_pubkey_hex(ev_claimant_pqc)[1] is None:
+        claimant_pqc_set.add(ev_claimant_pqc)
+
+    alg_err = validate_pqc_alg(ev.get("pqc_alg"))
+    if alg_err:
+        errs.append(f"epistemic_mass.m_verifiability: {alg_err}")
+
+    scheme = str(ev.get("attestation_scheme") or "").strip()
+
+    if state == "CHALLENGED":
+        if scheme != CHALLENGE_ATTESTATION_SCHEME_V2:
+            errs.append(
+                f"epistemic_mass.m_verifiability: CHALLENGED v2 requires attestation_scheme={CHALLENGE_ATTESTATION_SCHEME_V2!r}"
+            )
+        cpk = ev.get("challenger_pqc_pubkey")
+        csig = ev.get("challenger_pqc_sig")
+        pk_bytes, pk_err = validate_pqc_pubkey_hex(cpk)
+        if pk_err:
+            errs.append(f"epistemic_mass.m_verifiability: challenger_pqc_pubkey invalid ({pk_err})")
+        elif cpk in claimant_pqc_set:
+            errs.append(
+                "epistemic_mass.m_verifiability: Anti-Self-Certification violation — "
+                "challenger_pqc_pubkey must differ from claimant PQC pubkey(s)"
+            )
+        sig_bytes, sig_err = validate_pqc_sig_b64(csig)
+        if sig_err:
+            errs.append(f"epistemic_mass.m_verifiability: challenger_pqc_sig invalid ({sig_err})")
+        if errs or pk_bytes is None or sig_bytes is None:
+            return errs
+        backend = get_pqc_backend()
+        if backend is None:
+            errs.append(f"epistemic_mass.m_verifiability: {PQC_BACKEND_UNAVAILABLE}")
+            return errs
+        ref = str(ev.get("challenge_txid") or ev.get("counter_seal_id") or ev.get("evidence_ref") or "").strip()
+        msg = canonical_challenge_message_v2(eff_target_digest, ref)
+        if not backend.verify(pk_bytes, msg, sig_bytes):
+            errs.append("epistemic_mass.m_verifiability: challenger_pqc_sig SLH-DSA signature INVALID")
+        return errs
+
+    if state in ("SETTLED_BY_ORACLE", "SETTLED_BY_CONSENSUS"):
+        if scheme != SETTLEMENT_ATTESTATION_SCHEME_V2:
+            errs.append(
+                f"epistemic_mass.m_verifiability: {state} v2 requires attestation_scheme={SETTLEMENT_ATTESTATION_SCHEME_V2!r}"
+            )
+        pk_field = "verifier_pqc_pubkeys" if state == "SETTLED_BY_ORACLE" else "quorum_pqc_pubkeys"
+        sig_field = "verifier_pqc_sigs" if state == "SETTLED_BY_ORACLE" else "quorum_pqc_sigs"
+        mechanism = str(ev.get("mechanism") or "").strip()
+        req_count = 2 if (state == "SETTLED_BY_CONSENSUS" or mechanism == "multiparty_witness_quorum") else 1
+
+        independent_pqc = _check_claimant_pqc_overlap(
+            ev.get(pk_field),
+            field_name=pk_field,
+            state=state,
+            claimant_pqc_set=claimant_pqc_set,
+            errs=errs,
+        )
+        raw_sigs = ev.get(sig_field)
+        if not isinstance(raw_sigs, dict) or not raw_sigs:
+            errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires '{sig_field}' mapping pubkey->base64")
+            return errs
+
+        parsed_entries: List[Tuple[bytes, bytes, str]] = []
+        for pk_hex in independent_pqc:
+            sig_val = raw_sigs.get(pk_hex)
+            if sig_val is None:
+                errs.append(
+                    f"epistemic_mass.m_verifiability: missing SLH-DSA signature in '{sig_field}' for {pk_hex[:12]}..."
+                )
+                continue
+            pk_b, _ = validate_pqc_pubkey_hex(pk_hex)
+            sig_b, sig_err = validate_pqc_sig_b64(sig_val)
+            if sig_err or pk_b is None or sig_b is None:
+                errs.append(f"epistemic_mass.m_verifiability: '{sig_field}[{pk_hex[:12]}...]' invalid ({sig_err})")
+                continue
+            parsed_entries.append((pk_b, sig_b, pk_hex))
+
+        if errs:
+            return errs
+        if len(parsed_entries) < req_count:
+            errs.append(
+                f"epistemic_mass.m_verifiability: {state} v2 requires at least {req_count} independent SLH-DSA signature(s)"
+            )
+            return errs
+
+        backend = get_pqc_backend()
+        if backend is None:
+            errs.append(f"epistemic_mass.m_verifiability: {PQC_BACKEND_UNAVAILABLE}")
+            return errs
+
+        evidence_ref = str(ev.get("evidence_ref") or "").strip()
+        res_hash = str(ev.get("resolution_hash") or "").strip()
+        raw_window = ev.get("window_blocks")
+        eff_win = int(raw_window) if (state == "SETTLED_BY_CONSENSUS" and isinstance(raw_window, int) and not isinstance(raw_window, bool)) else None
+        msg = canonical_settlement_message_v2(
+            state,
+            eff_target_digest,
+            mechanism,
+            evidence_ref,
+            res_hash if state == "SETTLED_BY_ORACLE" else "",
+            window_blocks=eff_win,
+        )
+        verified = 0
+        for pk_b, sig_b, pk_hex in parsed_entries:
+            if not backend.verify(pk_b, msg, sig_b):
+                errs.append(f"epistemic_mass.m_verifiability: '{sig_field}[{pk_hex[:12]}...]' SLH-DSA signature INVALID")
+            else:
+                verified += 1
+        if verified < req_count:
+            errs.append(
+                f"epistemic_mass.m_verifiability: verified only {verified}/{req_count} SLH-DSA signatures in '{sig_field}'"
+            )
+    return errs

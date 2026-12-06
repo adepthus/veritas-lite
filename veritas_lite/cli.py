@@ -141,6 +141,8 @@ def _cmd_verify(args) -> int:
         argv.append("--require-envelope-signature")
     if args.require_canonical_mass:
         argv.append("--require-canonical-mass")
+    if getattr(args, "require_pqc", False):
+        argv.append("--require-pqc")
     return verify_main(argv)
 
 
@@ -148,6 +150,8 @@ def _cmd_check(args) -> int:
     argv = [args.path]
     if args.legacy_pl_check:
         argv.append("--legacy-pl-check")
+    if getattr(args, "require_pqc", False):
+        argv.append("--require-pqc")
     return check_main(argv)
 
 
@@ -168,6 +172,8 @@ def _cmd_gate(args) -> int:
         argv.append("--require-envelope-signature")
     if args.require_canonical_mass:
         argv.append("--require-canonical-mass")
+    if getattr(args, "require_pqc", False):
+        argv.append("--require-pqc")
     return gate_main(argv)
 
 
@@ -413,11 +419,13 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--require-signature", action="store_true")
     verify.add_argument("--require-envelope-signature", action="store_true")
     verify.add_argument("--require-canonical-mass", action="store_true")
+    verify.add_argument("--require-pqc", action="store_true")
     verify.set_defaults(func=_cmd_verify)
 
     check = sub.add_parser("check", help="Offline CHECK-V1 auditor (OK / FAIL)")
     check.add_argument("path")
     check.add_argument("--legacy-pl-check", action="store_true", help="Output legacy zgodne/niezgodne tokens")
+    check.add_argument("--require-pqc", action="store_true", help="Require hybrid veritas/bundle-sig/v2")
     check.set_defaults(func=_cmd_check)
 
     receipt = sub.add_parser("receipt", help="Generate one-page Markdown Human Receipt")
@@ -432,6 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--require-signature", action="store_true")
     gate.add_argument("--require-envelope-signature", action="store_true")
     gate.add_argument("--require-canonical-mass", action="store_true")
+    gate.add_argument("--require-pqc", action="store_true")
     gate.set_defaults(func=_cmd_gate)
 
     batch = sub.add_parser("batch", help="Batch chain steps, bundles, or digests into a single RFC 6962 Merkle epoch")
