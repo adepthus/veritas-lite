@@ -1,0 +1,72 @@
+name: Veritas Lean 4 Formal Verification
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "formal/**"
+      - ".github/workflows/lean.yml"
+  pull_request:
+    paths:
+      - "formal/**"
+      - ".github/workflows/lean.yml"
+  workflow_dispatch:
+
+jobs:
+  lean-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan and pinned Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(tr -d '\r\n' < formal/lean-toolchain)"
+
+      - name: Fail-closed scan for incomplete proofs or global axioms
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          lean_files = sorted(pathlib.Path("formal").rglob("*.lean"))
+          assert lean_files, "No .lean files found under formal/"
+          bad = []
+          for p in lean_files:
+              for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+                  if re.search(r"\b(sorry|admit)\b", line):
+                      bad.append(f"{p}:{lineno}: forbidden proof placeholder -> {line.strip()}")
+                  if re.match(r"^\s*axiom\b", line):
+                      bad.append(f"{p}:{lineno}: forbidden global axiom -> {line.strip()}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK clean scan across {len(lean_files)} Lean files (0 sorry/admit/axiom)")
+          PY
+
+      - name: Build Lean 4 proofs and verify #print axioms
+        working-directory: formal
+        run: |
+          lake clean
+          lake build 2>&1 | tee /tmp/lake_build.log
+          python3 - <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path("/tmp/lake_build.log").read_text(encoding="utf-8", errors="replace")
+          if "sorryAx" in log:
+              print("FAIL: sorryAx detected in lake build output!", file=sys.stderr)
+              sys.exit(1)
+          axiom_lines = [ln for ln in log.splitlines() if "depends on axioms:" in ln or "does not depend on any axioms" in ln]
+          if len(axiom_lines) < 25:
+              print(f"FAIL: expected >= 25 #print axioms lines, got {len(axiom_lines)}", file=sys.stderr)
+              sys.exit(1)
+          allowed = {"propext", "Quot.sound", "Classical.choice"}
+          for ln in axiom_lines:
+              m = re.search(r"depends on axioms: \[(.*)\]", ln)
+              if m:
+                  used = {x.strip() for x in m.group(1).split(",") if x.strip()}
+                  unexpected = used - allowed
+                  if unexpected:
+                      print(f"FAIL: unexpected axiom(s) {unexpected} in: {ln}", file=sys.stderr)
+                      sys.exit(1)
+          print(f"OK verified {len(axiom_lines)} theorem axiom reports with zero sorryAx")
+          PY

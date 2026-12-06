@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 EXCLUDED_DIR_NAMES = frozenset({
     ".git",
+    ".lake",
     "__pycache__",
     ".pytest_cache",
     "build",
