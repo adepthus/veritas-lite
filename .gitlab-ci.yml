@@ -33,6 +33,9 @@ test:python:
       tests/test_redteam_v1_1_3.py
       tests/test_adversarial_v1_1.py
       tests/test_check_vectors.py
+      tests/test_stream_v1.py
+      tests/test_robot_mesh.py
+      tests/test_redteam_swarm_v1_2.py
 
 verify:release:
   stage: verify
@@ -46,7 +49,10 @@ gate:supply_chain:
   extends: .python_base
   image: python:3.12-slim
   script:
-    - veritas-lite manifest examples/sample_dataset/files --check examples/sample_dataset/manifest.json
+    - >
+      veritas-lite manifest examples/sample_dataset
+      --check examples/sample_dataset/manifest.json
+      --exclude examples/sample_dataset/manifest.bundle.json
     - >
       veritas-lite gate
       --bundle examples/sample_dataset/manifest.bundle.json

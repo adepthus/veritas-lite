@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 EXCLUDED_DIR_NAMES = frozenset({
+    ".cache",
     ".git",
     ".lake",
     "__pycache__",

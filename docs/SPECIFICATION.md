@@ -31,7 +31,7 @@ Discrete state space $V = \{\text{UNVERIFIED}, \text{CHALLENGED}, \text{SETTLED\
   - `CHALLENGED`: valid `challenger_sig` over `veritas/challenge/v1\n` + canonical JSON `{"challenge_ref": ..., "target_digest": ...}`.
   - `SETTLED_BY_ORACLE`: valid signatures in `verifier_sigs` for ALL `verifier_pubkeys` ($\ge 1$, or $\ge 2$ for `multiparty_witness_quorum`) over `veritas/settle/v1\n` + canonical JSON `{"evidence_ref": ..., "mechanism": ..., "resolution_hash": ..., "state": ..., "target_digest": ..., "window_blocks": null}`.
   - `SETTLED_BY_CONSENSUS`: valid signatures in `quorum_sigs` for ALL `quorum_pubkeys` ($\ge 2$) over `veritas/settle/v1\n` + canonical JSON including signed integer `window_blocks` ($\ge 144$).
-  Binding external verdicts to `bundle_digest` prevents transplanting a verifier's approval of Alice's `ai_claim` onto Bob's `ai_claim` over the same file bytes, and signing `window_blocks` prevents post-hoc window inflation.
+  Binding external verdicts to `bundle_digest` prevents transplanting a verifier's approval of Alice's `ai_claim` onto Bob's `ai_claim` over the same file bytes, and signing `window_blocks` prevents post-hoc window inflation. For hybrid `v2` attestations (`veritas/settle/v2`, `veritas/challenge/v2`), **both** `BIP-340` and `SLH-DSA-SHA2-128s` sign the `v2` domain preimage (`msg_v2`), so stripping PQC fields invalidates `BIP-340` even when `require_pqc=False` (see [docs/QUANTUM_THREAT_MATRIX.md](QUANTUM_THREAT_MATRIX.md)).
 - **Non-Derivability:** Any attempt to set `mechanism` or `evidence_ref` to PoW/block-height/confirmations/OP_RETURN/OTS MUST fail closed.
 - **External Trust Boundary:** `veritas-lite` verifies signature authenticity and anti-self-certification; verifier governance and collusion resistance belong to the external protocol referenced in `evidence_ref`.
 
@@ -94,5 +94,5 @@ An append-only causal chain of agent steps (`IterationStep`) persisted as file-l
 
 `dM_verifiability / dM_irreversibility = 0` remains the mass rule: confirmations and bonds do not promote `UNVERIFIED`.
 
-See [docs/QUANTUM_THREAT_MATRIX.md](QUANTUM_THREAT_MATRIX.md) for the Post-Quantum Threat Matrix and the `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`) hybrid specification, and [docs/STREAMING_V1.md](STREAMING_V1.md) for `VERITAS-STREAM-V1` and `EQUIVOCATION_PROOF`.
+See [docs/QUANTUM_THREAT_MATRIX.md](QUANTUM_THREAT_MATRIX.md) for the Post-Quantum Threat Matrix and the `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`) hybrid specification, and [docs/STREAMING_V1.md](STREAMING_V1.md) for `VERITAS-STREAM-V1` and compact $O(\log N)$ `EQUIVOCATION_PROOF`.
 

@@ -2,7 +2,7 @@
 
 All notable engineering changes to `veritas-lite` are documented in this file.
 
-## [1.2.0] - 2026-12-06
+## [1.2.0] - 2026-12-07
 
 Major feature and verification release preserving the pure Layer 1 core (`dependencies = ["embit>=0.6.0"]`, zero GUI, zero network requirement for offline verification) and the frozen `veritas/bundle-sig/v1` / `CHECK-V1` contracts.
 
