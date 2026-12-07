@@ -28,6 +28,7 @@ EXCLUDED_DIR_NAMES = frozenset({
 })
 
 EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo", ".zip")
+LF_ENFORCED_SUFFIXES = (".py", ".md", ".json", ".jsonl", ".toml", ".yml", ".yaml", ".lean", ".sh", ".txt")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
@@ -271,6 +272,16 @@ def write_sha256sums(repo_root: Path, output_path: Path) -> int:
     files = collect_release_files(repo_root, output_path=output_path)
     if not files:
         raise RuntimeError(f"No release files found under {repo_root}")
+
+    crlf_files = [
+        rel_posix
+        for rel_posix, full_path in files
+        if rel_posix.endswith(LF_ENFORCED_SUFFIXES) and b"\r\n" in full_path.read_bytes()
+    ]
+    if crlf_files:
+        raise RuntimeError(
+            f"CRLF line endings found in release text files (normalize to LF per .gitattributes): {crlf_files[:10]}"
+        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8", newline="\n") as handle:

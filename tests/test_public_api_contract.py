@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Frozen public surface of veritas-lite 1.2.0 and the symbols the desktop bridge imports.
+"""Frozen public surface of veritas-lite 1.2.1 and the symbols the desktop bridge imports.
 
 Parameter shape is kind:name:r|d (required or defaulted). Default values are not frozen,
 so a repr change cannot silently rewrite the contract. Renaming, reordering, or dropping
@@ -8,6 +8,7 @@ a parameter fails this test.
 from __future__ import annotations
 
 import ast
+import enum
 import importlib
 import inspect
 from pathlib import Path
@@ -16,7 +17,7 @@ import veritas_lite
 
 ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = ROOT.parent / "veritas-notary-desktop"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 PUBLIC_ALL = (
     '__version__',
@@ -82,7 +83,7 @@ CALL_SHAPES = {
     'IterationLoopError': None,
     'IterationStep': '(POSITIONAL_OR_KEYWORD:index:r,POSITIONAL_OR_KEYWORD:parent_rolling_hash:r,POSITIONAL_OR_KEYWORD:hypothesis:r,POSITIONAL_OR_KEYWORD:falsifier:r,POSITIONAL_OR_KEYWORD:input_sha256:r,POSITIONAL_OR_KEYWORD:procedure_sha256:r,POSITIONAL_OR_KEYWORD:output_sha256:r,POSITIONAL_OR_KEYWORD:kdf_note:r,POSITIONAL_OR_KEYWORD:verifiability:r,POSITIONAL_OR_KEYWORD:rolling_hash:r,POSITIONAL_OR_KEYWORD:challenge_ref:d,POSITIONAL_OR_KEYWORD:recorded_at:d,POSITIONAL_OR_KEYWORD:signer_pubkey:d,POSITIONAL_OR_KEYWORD:schnorr_signature:d,POSITIONAL_OR_KEYWORD:sig_scheme:d)',
     'PreExecutionGateError': None,
-    'VerifiabilityState': '(VAR_POSITIONAL:values:r)',
+    'VerifiabilityState': 'ENUM:UNVERIFIED,CHALLENGED,SETTLED_BY_ORACLE,SETTLED_BY_CONSENSUS',
     'VeritasToolGate': '(POSITIONAL_OR_KEYWORD:chain_path:r,KEYWORD_ONLY:privkey:d,KEYWORD_ONLY:require_signed_precommit:d,KEYWORD_ONLY:policy_fn:d)',
     'advance': '(POSITIONAL_OR_KEYWORD:steps:r,KEYWORD_ONLY:hypothesis:r,KEYWORD_ONLY:falsifier:r,KEYWORD_ONLY:input_sha256:r,KEYWORD_ONLY:procedure_sha256:r,KEYWORD_ONLY:output_sha256:r,KEYWORD_ONLY:parent_rolling_hash:d,KEYWORD_ONLY:privkey:d,KEYWORD_ONLY:recorded_at:d)',
     'append_step_jsonl': '(POSITIONAL_OR_KEYWORD:path:r,KEYWORD_ONLY:hypothesis:r,KEYWORD_ONLY:falsifier:r,KEYWORD_ONLY:input_sha256:r,KEYWORD_ONLY:procedure_sha256:r,KEYWORD_ONLY:output_sha256:r,KEYWORD_ONLY:privkey:d,KEYWORD_ONLY:require_signatures:d,KEYWORD_ONLY:expected_pubkey:d)',
@@ -269,6 +270,8 @@ DESKTOP_IMPORTS = {
 
 
 def _shape(obj):
+    if isinstance(obj, type) and issubclass(obj, enum.Enum):
+        return 'ENUM:' + ','.join(m.name for m in obj)
     try:
         sig = inspect.signature(obj)
     except (TypeError, ValueError):

@@ -2,6 +2,14 @@
 
 All notable engineering changes to `veritas-lite` are documented in this file.
 
+## [1.2.1] - 2026-12-07
+
+Cross-platform CI compatibility and deterministic LF manifest patch release (zero cryptographic or public API changes relative to `v1.2.0`).
+
+### CI & Release Hygiene Fixes
+- **Python 3.10 Enum Contract Compatibility (`tests/test_public_api_contract.py`):** Replaced CPython version-dependent `inspect.signature(VerifiabilityState)` (`EnumMeta.__call__` changed between Python 3.10 and 3.11+) with deterministic member-list freezing (`ENUM:UNVERIFIED,CHALLENGED,SETTLED_BY_ORACLE,SETTLED_BY_CONSENSUS`), restoring 100% green matrix parity across Python 3.10, 3.12, and 3.13 on Linux and Windows.
+- **LF Line-Ending Enforcement in `SHA256SUMS` (`scripts/verify_release.py`, `test_vectors/`):** Re-generated `SHA256SUMS` against `.gitattributes`-normalized LF blobs for all 5 `test_vectors/check_v1_pqc/` & `test_vectors/stream_v1/` JSON files and added a fail-closed CRLF guard in `write_sha256sums` so Windows checkouts can never write CRLF digests into `SHA256SUMS`.
+
 ## [1.2.0] - 2026-12-07
 
 Major feature and verification release preserving the pure Layer 1 core (`dependencies = ["embit>=0.6.0"]`, zero GUI, zero network requirement for offline verification) and the frozen `veritas/bundle-sig/v1` / `CHECK-V1` contracts.
