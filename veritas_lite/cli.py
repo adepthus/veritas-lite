@@ -119,14 +119,23 @@ def _cmd_manifest(args) -> int:
 
 def _cmd_bundle(args) -> int:
     try:
+        pqc_hex = getattr(args, "pqc_privkey_hex", None)
+        if pqc_hex and not args.privkey_hex:
+            print(
+                "FAIL bundle: --pqc-privkey-hex requires --privkey-hex for hybrid veritas/bundle-sig/v2",
+                file=sys.stderr,
+            )
+            return 1
         privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
+        pqc_privkey = bytes.fromhex(pqc_hex.strip()) if pqc_hex else None
         bundle = build_ai_bundle(
             content_path=args.content,
             ai_claim=args.claim or "",
             sign_privkey=privkey,
+            sign_pqc_privkey=pqc_privkey,
         )
         out = write_ai_bundle(bundle, args.out)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
         print(f"FAIL bundle: {exc}", file=sys.stderr)
         return 1
     print(f"OK bundle -> {out}")
@@ -240,7 +249,14 @@ def _cmd_keygen(args) -> int:
             )
         else:
             key_doc = generate_signing_keypair()
-    except (ValueError, TypeError) as exc:
+        if getattr(args, "pqc", False):
+            from .pqc_core import generate_pqc_keypair
+
+            pqc_doc = generate_pqc_keypair()
+            key_doc["pqc_alg"] = pqc_doc["pqc_alg"]
+            key_doc["pqc_pubkey"] = pqc_doc["pqc_pubkey"]
+            key_doc["pqc_privkey_hex"] = pqc_doc["pqc_privkey_hex"]
+    except (ValueError, TypeError, RuntimeError) as exc:
         print(f"FAIL keygen: {exc}", file=sys.stderr)
         return 1
 
@@ -283,15 +299,18 @@ def _cmd_keygen(args) -> int:
                 except OSError:
                     pass
             raise
-        public_view = {k: v for k, v in key_doc.items() if k != "privkey_hex"}
+        public_view = {
+            k: v for k, v in key_doc.items() if k not in ("privkey_hex", "pqc_privkey_hex")
+        }
         public_view["out"] = args.out
         if args.json:
             print(json.dumps(public_view, ensure_ascii=False, indent=2))
         else:
             path_part = f" path={key_doc['path']}" if "path" in key_doc else ""
+            pqc_part = f" pqc_pubkey={key_doc['pqc_pubkey']}" if "pqc_pubkey" in key_doc else ""
             print(
                 f"OK keygen -> {args.out} pubkey_xonly={key_doc['pubkey_xonly']} "
-                f"key_type={key_doc['key_type']}{path_part}"
+                f"key_type={key_doc['key_type']}{path_part}{pqc_part}"
             )
         return 0
 
@@ -303,6 +322,10 @@ def _cmd_keygen(args) -> int:
         print(f"key_type={key_doc['key_type']}")
         print(f"pubkey_xonly={key_doc['pubkey_xonly']}")
         print(f"privkey_hex={key_doc['privkey_hex']}")
+        if "pqc_pubkey" in key_doc:
+            print(f"pqc_alg={key_doc['pqc_alg']}")
+            print(f"pqc_pubkey={key_doc['pqc_pubkey']}")
+            print(f"pqc_privkey_hex={key_doc['pqc_privkey_hex']}")
     return 0
 
 
@@ -379,7 +402,8 @@ def build_parser() -> argparse.ArgumentParser:
     keygen.add_argument("--account", type=int, default=0, help="Account index for m/8374' derivation (default: 0)")
     keygen.add_argument("--role", type=int, default=0, help="Role (0=author, 1=verifier, 2=challenger; default: 0)")
     keygen.add_argument("--index", type=int, default=0, help="Address/key index for m/8374' derivation (default: 0)")
-    keygen.add_argument("--json", action="store_true", help="Output JSON to stdout (omits privkey_hex when --out is set)")
+    keygen.add_argument("--pqc", action="store_true", help="Also generate optional FIPS 205 SLH-DSA-SHA2-128s keys (requires [pqc])")
+    keygen.add_argument("--json", action="store_true", help="Output JSON to stdout (omits privkey_hex/pqc_privkey_hex when --out is set)")
     keygen.set_defaults(func=_cmd_keygen)
 
     step = sub.add_parser("step", help="Seal a causal agent step (optionally persist to --chain JSONL)")
@@ -414,6 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
     bundle.add_argument("--out", required=True)
     bundle.add_argument("--claim", default="")
     bundle.add_argument("--privkey-hex", help="Optional 32-byte hex secret for BIP-340 Schnorr signing")
+    bundle.add_argument("--pqc-privkey-hex", help="Optional 64-byte hex SLH-DSA-SHA2-128s secret for hybrid veritas/bundle-sig/v2 (requires --privkey-hex)")
     bundle.set_defaults(func=_cmd_bundle)
 
     verify = sub.add_parser("verify", help="Fail-closed bundle verification (OK / FAIL)")

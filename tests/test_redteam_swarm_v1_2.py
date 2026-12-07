@@ -1116,6 +1116,154 @@ def test_polish_verify_release_ignores_untracked_zip(tmp_path):
     assert not any(line.endswith("veritas_lite.zip") for line in sums_lines)
 
 
+def test_audit_stream_cli_expected_pqc_pubkey(tmp_path):
+    _require_pqc_or_skip()
+    import json
+    from veritas_lite.stream import main as stream_cli_main
+
+    sk_bip = bytes.fromhex("79" * 32)
+    kp = generate_pqc_keypair()
+    sk_pqc = bytes.fromhex(kp["pqc_privkey_hex"])
+    pk_pqc = kp["pqc_pubkey"]
+    wrong_pk_pqc = generate_pqc_keypair()["pqc_pubkey"]
+
+    s = VeritasStream("cli-expected-pqc", privkey=sk_bip, pqc_privkey=sk_pqc, checkpoint_interval=1)
+    s.append(b"stream-pqc-item")
+    s.close()
+    stream_path = tmp_path / "v2_stream.json"
+    stream_path.write_text(json.dumps(s.to_dict()), encoding="utf-8")
+
+    assert (
+        stream_cli_main(["verify", str(stream_path), "--require-pqc", "--expected-pqc-pubkey", pk_pqc])
+        == 0
+    )
+    assert (
+        stream_cli_main(["verify", str(stream_path), "--require-pqc", "--expected-pqc-pubkey", wrong_pk_pqc])
+        == 1
+    )
+    assert (
+        stream_cli_main(["verify", str(stream_path), "--require-pqc", "--expected-pqc-pubkey", pk_pqc.upper()])
+        == 1
+    )
+    assert (
+        stream_cli_main(["verify", str(stream_path), "--require-pqc", "--expected-pqc-pubkey", "bad-hex"])
+        == 1
+    )
+
+
+def test_audit_cli_pqc_keygen_and_bundle_v2_e2e(tmp_path, monkeypatch, capsys):
+    _require_pqc_or_skip()
+    import json
+    from veritas_lite.cli import main as cli_main
+    from veritas_lite.pqc_core import PQC_BACKEND_UNAVAILABLE
+
+    key_file = tmp_path / "hybrid_keys.json"
+    payload_bytes = b"cli hybrid v2 artifact\n"
+    payload_file = tmp_path / "artifact.txt"
+    payload_file.write_bytes(payload_bytes)
+    bundle_file = tmp_path / "v2.bundle.json"
+    check_file = tmp_path / "v2.check.json"
+
+    assert cli_main(["keygen", "--pqc", "--out", str(key_file), "--json"]) == 0
+    out_kg = capsys.readouterr().out
+    public_view = json.loads(out_kg)
+    assert "pubkey_xonly" in public_view and "pqc_pubkey" in public_view
+    assert "privkey_hex" not in public_view and "pqc_privkey_hex" not in public_view
+    assert "privkey_hex" not in out_kg and "pqc_privkey_hex" not in out_kg
+
+    secret_doc = json.loads(key_file.read_text(encoding="utf-8"))
+    priv_hex = secret_doc["privkey_hex"]
+    pqc_priv_hex = secret_doc["pqc_privkey_hex"]
+    assert len(bytes.fromhex(priv_hex)) == 32
+    assert len(bytes.fromhex(pqc_priv_hex)) == 64
+
+    # Missing --privkey-hex with --pqc-privkey-hex must fail closed cleanly
+    capsys.readouterr()
+    assert (
+        cli_main([
+            "bundle",
+            "--content",
+            str(payload_file),
+            "--out",
+            str(tmp_path / "bad.bundle.json"),
+            "--pqc-privkey-hex",
+            pqc_priv_hex,
+        ])
+        == 1
+    )
+
+    # Full CLI v2 flow: keygen --pqc -> bundle --pqc-privkey-hex -> verify / batch / check --require-pqc
+    assert (
+        cli_main([
+            "bundle",
+            "--content",
+            str(payload_file),
+            "--out",
+            str(bundle_file),
+            "--claim",
+            "cli v2 claim",
+            "--privkey-hex",
+            priv_hex,
+            "--pqc-privkey-hex",
+            pqc_priv_hex,
+        ])
+        == 0
+    )
+    bundle_doc = json.loads(bundle_file.read_text(encoding="utf-8"))
+    assert bundle_doc["signatures"]["scheme"] == BUNDLE_SIG_SCHEME_V2
+
+    assert (
+        cli_main([
+            "verify",
+            str(bundle_file),
+            "--content",
+            str(payload_file),
+            "--require-envelope-signature",
+            "--require-pqc",
+        ])
+        == 0
+    )
+    assert (
+        cli_main([
+            "batch",
+            "--bundle",
+            str(bundle_file),
+            "--require-signatures",
+            "--require-envelope-signature",
+            "--require-pqc",
+        ])
+        == 0
+    )
+
+    check_doc = dict(bundle_doc)
+    check_doc["content_utf8"] = payload_bytes.decode("utf-8")
+    check_file.write_text(json.dumps(check_doc), encoding="utf-8")
+    assert cli_main(["check", str(check_file), "--require-pqc"]) == 0
+
+    # Simulated absent PQC backend must fail closed with PQC_BACKEND_UNAVAILABLE (no traceback)
+    monkeypatch.setattr(pqc_core, "get_pqc_backend", lambda preferred=None: None)
+    capsys.readouterr()
+    assert cli_main(["keygen", "--pqc"]) == 1
+    assert PQC_BACKEND_UNAVAILABLE in capsys.readouterr().err
+
+    assert (
+        cli_main([
+            "bundle",
+            "--content",
+            str(payload_file),
+            "--out",
+            str(tmp_path / "nobackend.bundle.json"),
+            "--privkey-hex",
+            priv_hex,
+            "--pqc-privkey-hex",
+            pqc_priv_hex,
+        ])
+        == 1
+    )
+    assert PQC_BACKEND_UNAVAILABLE in capsys.readouterr().err
+
+
+
 
 
 

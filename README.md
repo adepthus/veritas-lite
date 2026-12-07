@@ -86,6 +86,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
    - **Layer 1 (Author's Immutable Commitment):** BIP-340 Schnorr signs the canonical JSON of `{schema, created_at, content_sha256, content_blake2b, content_name, identity, seal, ai_claim}` and defines `bundle_digest = SHA-256(...)`. Mutating `ai_claim`, `created_at`, `content_name`, `seal`, or `identity` invalidates the signature fail-closed.
    - **Layer 2 (Post-Signing External State):** `l1`, `l2`, and `epistemic_mass` evolve independently alongside the author's signature — so Bitcoin confirmation growth (0 → 6+ blocks) and later external oracle/consensus verdicts never break the author's signature.
    - Use `--require-envelope-signature` to reject legacy content-hash-only signatures.
+   - **Default `v1` vs Optional Hybrid `v2` (`[pqc]`):** Default `veritas/bundle-sig/v1` signs with `BIP-340` Schnorr only and is **not** resistant to Shor's algorithm; optional `[pqc]` hybrid `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`, `7,856 B` signatures) is enforced fail-closed only under `--require-pqc` (`require_pqc=True`), and can be created via `veritas-lite keygen --pqc` / `bundle --pqc-privkey-hex`. See [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md).
 2. **Orthogonal Epistemic Mass `M_E = (M_irreversibility, M_verifiability)`**
    - `M_irreversibility` is a parameterized ordering index of public commitment revision cost (confirmations, fees, bond). Its `score` is **deterministically recomputed** during verification (`SCORE_MISMATCH` on tampering). It is **not** a physical unit and carries strictly zero information about semantic truth (`dM_verifiability / dM_irreversibility = 0`).
    - `M_verifiability` is a discrete state: `UNVERIFIED`, `CHALLENGED`, `SETTLED_BY_ORACLE`, or `SETTLED_BY_CONSENSUS`.
@@ -97,7 +98,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 4. **Pre-Execution Gating (`VeritasToolGate`), Key Domain Separation & 3-Tier Anchoring**
    - Closes the post-hoc selective-logging gap for tool-calling agents by committing `PRE_EXECUTION` state (`fsync`, `<1–15 ms` local hot path) before side effects execute.
    - **Key Domain Separation (`m/8374'` vs `m/86'`):** AI logs, manifests, and bundles sign strictly with raw untweaked BIP-340 x-only keys (`P`, `key_type="bip340-untweaked-xonly"`) via `veritas-lite keygen` (CSPRNG or `m/8374'/0'/<account>'/<role>/<index>`). Legacy `taproot_xonly` aliases must match `pubkey_xonly` fail-closed. `m/86'/0'/0'/0/0` (`derive_bip86_receive`) is strictly reserved for on-chain Taproot Fidelity Bond UTXOs (`bc1p...`, tweaked `Q`).
-   - **3-Tier Asynchronous Anchoring + BLAKE2b Combiner:** Local `fsync` never waits on external anchoring; N steps/bundles fold via RFC 6962 SHA-256 Merkle (`0x00`/`0x01`) into Tier 1 OTS (default, zero-spam), Tier 2 periodic `37 B` `VRT1` `OP_RETURN` (`<= 80 B / 83 B`), or Tier 3 optional RFC 3161 X.509/PKI compliance bridge (outside zero-CA core TCB). Stdlib BLAKE2b-256 provides local defense-in-depth and an optional `32 B` dual-hash combiner (`SHA256("veritas/dual-hash/v1\x00" || sha256 || blake2b)`).
+   - **3-Tier Asynchronous Anchoring + BLAKE2b Combiner:** Local `fsync` never waits on external anchoring; N steps/bundles fold via RFC 6962 SHA-256 Merkle (`0x00`/`0x01`) into Bitcoin Layer 0 (Tier 1 OTS default, Tier 2 periodic `37 B` `VRT1` `OP_RETURN <= 80 B / 83 B`) or Tier 3 optional RFC 3161 X.509/PKI compliance bridge (outside zero-CA core TCB). Stdlib `BLAKE2b-256` and the optional `32 B` dual-hash combiner (`veritas/dual-hash/v1`, flag `VRT1 0x02`) harden against single-hash collision failure (NOT against Shor's algorithm); the secondary `XTB` protection rail in `veritas_lite/extensions/dual_rail.py` is strictly opt-in (the core time rail is Bitcoin).
    - Zero GUI imports, zero token, zero cloud dependency, zero telemetry.
 
 ---
@@ -127,19 +128,19 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 
 | Command | Purpose |
 |---|---|
-| `veritas-lite keygen` | Generate CSPRNG or derive (`m/8374'/0'/<account>'/<role>/<index>`) raw untweaked BIP-340 signing keypair (`bip340-untweaked-xonly`; `chmod 0600` with `--out`) |
+| `veritas-lite keygen` | Generate CSPRNG or derive (`m/8374'/0'/<account>'/<role>/<index>`) raw untweaked BIP-340 signing keypair (`bip340-untweaked-xonly`; `chmod 0600` with `--out`; optional `--pqc` adds `[pqc]` FIPS 205 `SLH-DSA-SHA2-128s`) |
 | `veritas-lite step` | Seal a causal agent step (stateless or append+fsync to `--chain` JSONL, optional BIP-340 signature) |
 | `veritas-lite verify-chain` | Fail-closed audit of an Agent Flight Recorder JSONL chain (detects 1-byte tamper, rollback, skipped step, self-certification) |
 | `veritas-lite manifest` | Freeze or verify a directory tree into deterministic `veritas_manifest_v1` (`root_sha256`) |
-| `veritas-lite bundle` | Build a `veritas_ai_bundle_v1` JSON with two-component `epistemic_mass` and optional BIP-340 signature |
-| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, and canonical `M_E` |
-| `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--legacy-pl-check` for archived Polish scripts) |
+| `veritas-lite bundle` | Build a `veritas_ai_bundle_v1` JSON with two-component `epistemic_mass` and optional BIP-340 (`--privkey-hex`) or hybrid v2 (`--pqc-privkey-hex`) signature |
+| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, canonical `M_E`, and optional `--require-pqc` |
+| `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--require-pqc`; `--legacy-pl-check` for archived Polish scripts) |
 | `veritas-lite receipt` | Generate a one-page Markdown Human Receipt for auditors |
-| `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes) |
-| `veritas-lite batch` | Batch verified flight-recorder steps, bundles, or SHA-256 digests into one RFC 6962 `veritas_epoch_batch_v1` Merkle epoch |
+| `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes; optional `--require-pqc`) |
+| `veritas-lite batch` | Batch verified flight-recorder steps, bundles, or SHA-256 digests into one RFC 6962 `veritas_epoch_batch_v1` Merkle epoch (optional `--require-pqc`) |
 | `veritas-lite verify-batch` | Fail-closed verification of a `veritas_epoch_batch_v1` JSON file (and optional `--leaf` inclusion check) |
 | `veritas-lite op-return` | Build canonical Bitcoin Mainnet `OP_RETURN` scriptPubKey (`<= 80 B` payload or `--epoch-root <64hex>` for `37 B` `VRT1` epoch script) |
-| `veritas-lite stream` | Audit `VERITAS-STREAM-V1` streams (`EOS`, Time-Sandwich, RFC 6962) & detect/verify `EQUIVOCATION_PROOF` (direct aliases: `veritas-stream`, `veritas-verify`, `veritas-check`) |
+| `veritas-lite stream` | Audit `VERITAS-STREAM-V1` streams (`EOS`, Time-Sandwich, RFC 6962, `--require-pqc`, `--expected-pqc-pubkey`) & detect/verify `EQUIVOCATION_PROOF` (direct aliases: `veritas-stream`, `veritas-verify`, `veritas-check`) |
 
 ---
 
@@ -148,6 +149,7 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 - **Specification (CC-BY-4.0):** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
 - **Quantum Threat Matrix & Hybrid `v2`:** [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md)
 - **Verifiable Streaming & Equivocation Proofs:** [docs/STREAMING_V1.md](docs/STREAMING_V1.md)
+- **Formal Verification (Lean 4):** [formal/README.md](formal/README.md) (35 constructive state-machine theorems, `0 sorry`, `0 Classical.choice`, `zero Mathlib`)
 - **AI Safety 1-Pager:** [docs/AI_SAFETY_ONE_PAGER.md](docs/AI_SAFETY_ONE_PAGER.md)
 - **Project Origin:** [ORIGIN.md](ORIGIN.md)
 - **Test Suite:** `pytest -v` (enforces zero-GUI AST isolation, fail-closed invariants, Anti-Self-Certification, persistent flight recorder, `CHECK-V1` golden vectors, and end-to-end CLI/demo execution)

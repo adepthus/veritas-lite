@@ -814,6 +814,11 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--allow-open", action="store_true", help="Do not require terminal EOS checkpoint")
     v.add_argument("--require-pqc", action="store_true", help="Require veritas/stream-checkpoint/v2 (hybrid SLH-DSA)")
     v.add_argument("--expected-pubkey", default=None)
+    v.add_argument(
+        "--expected-pqc-pubkey",
+        default=None,
+        help="Expected 64-char lowercase hex SLH-DSA-SHA2-128s curator pubkey",
+    )
 
     de = sub.add_parser(
         "detect-equivocation",
@@ -851,6 +856,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             require_eos=not args.allow_open,
             require_pqc=args.require_pqc,
             expected_pubkey=args.expected_pubkey,
+            expected_pqc_pubkey=args.expected_pqc_pubkey,
         )
         if ok:
             print(f"OK {STREAM_SCHEMA} stream_id={doc['stream_id']} chunks={len(doc['chunks'])}")

@@ -43,10 +43,19 @@ A pure offline verifier `verify_equivocation_proof(proof)` rejects false accusat
 ## 4. CLI Usage
 
 ```bash
-veritas-stream verify stream.json [--allow-open] [--require-pqc]
+veritas-stream verify stream.json [--allow-open] [--require-pqc] [--expected-pubkey <64hex>] [--expected-pqc-pubkey <64hex>]
 veritas-stream detect-equivocation cp_a.json cp_b.json [--stream-b stream_b.json] [-o equivocation.json]
 veritas-stream verify-equivocation equivocation.json [--require-pqc]
 
 # Equivalent via unified CLI:
 veritas-lite stream verify stream.json
 ```
+
+**Exit codes (`veritas-stream`):**
+
+| Code | Meaning |
+|---|---|
+| `0` | Verification passed / no equivocation detected |
+| `1` | Verification failure, missing backend, or I/O parse error |
+| `2` | CLI usage / missing subcommand error |
+| `3` | `EQUIVOCATION_PROOF` detected and emitted by `detect-equivocation` |
