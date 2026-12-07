@@ -96,7 +96,13 @@ def test_stream_integrity_attacks_and_eos_truncation():
     for p in payloads[:3]:
         s.append(p, witness_roots={"peer-1": "bb" * 32})
 
-    # Open stream without EOS -> ok with require_eos=False, TRUNCATED_STREAM with require_eos=True
+    # Uncheckpointed trailing chunk (seq=2) must fail closed even with require_eos=False
+    uncheckpointed_doc = s.to_dict()
+    ok_u, errs_u = verify_stream(uncheckpointed_doc, payloads=payloads[:3], require_eos=False)
+    assert ok_u is False and any(ERR_TRUNCATED_STREAM in e for e in errs_u)
+
+    # Checkpoint tip (without EOS) -> ok with require_eos=False, TRUNCATED_STREAM with require_eos=True
+    s.checkpoint(is_eos=False)
     open_doc = s.to_dict()
     assert verify_stream(open_doc, payloads=payloads[:3], require_eos=False)[0] is True
     ok_t, errs_t = verify_stream(open_doc, payloads=payloads[:3], require_eos=True)

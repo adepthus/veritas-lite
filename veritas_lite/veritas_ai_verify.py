@@ -160,6 +160,8 @@ def validate_epistemic_mass_section(
     claimant_pubkeys: Optional[Sequence[str]] = None,
     bundle_digest: Optional[str] = None,
     content_sha256: Optional[str] = None,
+    claimant_pqc_pubkeys: Optional[Sequence[str]] = None,
+    require_pqc: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """Validate two-component `epistemic_mass`, recompute `score`, and enforce BIP-340 attestations."""
     errs: List[str] = []
@@ -265,32 +267,39 @@ def validate_epistemic_mass_section(
                 content_sha256=content_sha256,
             )
         )
-        from .pqc_core import evidence_has_pqc_fields, validate_pqc_verifiability_evidence
-
-        if evidence_has_pqc_fields(verif):
-            ident_pqc = identity.get("pqc_pubkey") if isinstance(identity, dict) else None
-            pqc_claimants = [str(ident_pqc)] if isinstance(ident_pqc, str) else []
-            eff_target = str(
-                bundle_digest
-                or verif.get("bundle_digest")
-                or content_sha256
-                or verif.get("content_sha256")
-                or ""
-            ).strip().lower()
-            errs.extend(
-                validate_pqc_verifiability_evidence(
-                    state,
-                    verif,
-                    claimant_pqc_pubkeys=pqc_claimants,
-                    eff_target_digest=eff_target,
-                    require_pqc=False,
-                )
-            )
     else:
         if UNVERIFIED_CONTENT_NOTICE not in notice:
             errs.append(
                 f"epistemic_mass.m_verifiability.notice: UNVERIFIED requires explicit notice {UNVERIFIED_CONTENT_NOTICE!r}"
             )
+
+    from .pqc_core import evidence_has_pqc_fields, validate_pqc_verifiability_evidence
+
+    if evidence_has_pqc_fields(verif) or (require_pqc and state != VerifiabilityState.UNVERIFIED.value):
+        pqc_claimant_set: Set[str] = set()
+        ident_pqc = identity.get("pqc_pubkey") if isinstance(identity, dict) else None
+        if isinstance(ident_pqc, str) and ident_pqc.strip():
+            pqc_claimant_set.add(ident_pqc.strip())
+        if claimant_pqc_pubkeys is not None:
+            for item_pqc in claimant_pqc_pubkeys:
+                if isinstance(item_pqc, str) and item_pqc.strip():
+                    pqc_claimant_set.add(item_pqc.strip())
+        eff_target = str(
+            bundle_digest
+            or verif.get("bundle_digest")
+            or content_sha256
+            or verif.get("content_sha256")
+            or ""
+        ).strip().lower()
+        for p_err in validate_pqc_verifiability_evidence(
+            state,
+            verif,
+            claimant_pqc_pubkeys=sorted(pqc_claimant_set),
+            eff_target_digest=eff_target,
+            require_pqc=require_pqc,
+        ):
+            if p_err not in errs:
+                errs.append(p_err)
 
     if not errs:
         if state == VerifiabilityState.UNVERIFIED.value:
@@ -627,30 +636,11 @@ def verify_bundle_dict(
         claimant_pubkeys=claimant_pks,
         bundle_digest=b_digest,
         content_sha256=c_sha,
+        claimant_pqc_pubkeys=claimant_pqc_pks,
+        require_pqc=require_pqc,
     )
     errs.extend(em_errs)
     notes.extend(em_notes)
-
-    em_obj = bundle.get("epistemic_mass")
-    if isinstance(em_obj, dict) and isinstance(em_obj.get("m_verifiability"), dict):
-        verif_obj = em_obj["m_verifiability"]
-        verif_state = str(verif_obj.get("state") or "").strip().upper()
-        if verif_state != VerifiabilityState.UNVERIFIED.value:
-            from .pqc_core import validate_pqc_verifiability_evidence
-
-            eff_v_target = str(
-                b_digest or verif_obj.get("bundle_digest") or c_sha or verif_obj.get("content_sha256") or ""
-            ).strip().lower()
-            pqc_em_errs = validate_pqc_verifiability_evidence(
-                verif_state,
-                verif_obj,
-                claimant_pqc_pubkeys=claimant_pqc_pks,
-                eff_target_digest=eff_v_target,
-                require_pqc=require_pqc,
-            )
-            for p_err in pqc_em_errs:
-                if p_err not in errs:
-                    errs.append(p_err)
 
     sigs_raw = bundle.get("signatures")
     if isinstance(sigs_raw, dict) and not entries and sigs_raw.get("bundle_digest"):

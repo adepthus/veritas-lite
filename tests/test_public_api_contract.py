@@ -110,7 +110,7 @@ CALL_SHAPES = {
     'sign_settlement_evidence': '(POSITIONAL_OR_KEYWORD:state:r,KEYWORD_ONLY:bundle_digest:d,KEYWORD_ONLY:content_sha256:d,KEYWORD_ONLY:mechanism:r,KEYWORD_ONLY:evidence_ref:r,KEYWORD_ONLY:signer_privkeys:r,KEYWORD_ONLY:resolution_hash:d,KEYWORD_ONLY:window_blocks:d)',
     'transition_verifiability': '(POSITIONAL_OR_KEYWORD:step:r,POSITIONAL_OR_KEYWORD:state:r,KEYWORD_ONLY:challenge_ref:d)',
     'validate_ai_bundle_structure': '(POSITIONAL_OR_KEYWORD:bundle:r)',
-    'validate_epistemic_mass_section': '(POSITIONAL_OR_KEYWORD:epistemic_mass:r,KEYWORD_ONLY:seal:d,KEYWORD_ONLY:l1:d,KEYWORD_ONLY:identity:d,KEYWORD_ONLY:claimant_pubkey:d,KEYWORD_ONLY:claimant_pubkeys:d,KEYWORD_ONLY:bundle_digest:d,KEYWORD_ONLY:content_sha256:d)',
+    'validate_epistemic_mass_section': '(POSITIONAL_OR_KEYWORD:epistemic_mass:r,KEYWORD_ONLY:seal:d,KEYWORD_ONLY:l1:d,KEYWORD_ONLY:identity:d,KEYWORD_ONLY:claimant_pubkey:d,KEYWORD_ONLY:claimant_pubkeys:d,KEYWORD_ONLY:bundle_digest:d,KEYWORD_ONLY:content_sha256:d,KEYWORD_ONLY:claimant_pqc_pubkeys:d,KEYWORD_ONLY:require_pqc:d)',
     'validate_verifiability_evidence': '(POSITIONAL_OR_KEYWORD:target_state:r,POSITIONAL_OR_KEYWORD:verifiability_evidence:d,KEYWORD_ONLY:claimant_pubkey:d,KEYWORD_ONLY:claimant_pubkeys:d,KEYWORD_ONLY:bundle_digest:d,KEYWORD_ONLY:content_sha256:d)',
     'verify_bundle_dict': '(POSITIONAL_OR_KEYWORD:bundle:r,POSITIONAL_OR_KEYWORD:content_path:d,POSITIONAL_OR_KEYWORD:require_signature:d,POSITIONAL_OR_KEYWORD:require_canonical_mass:d,POSITIONAL_OR_KEYWORD:require_envelope_signature:d,POSITIONAL_OR_KEYWORD:require_pqc:d)',
     'verify_chain': '(POSITIONAL_OR_KEYWORD:steps:r,KEYWORD_ONLY:require_signatures:d,KEYWORD_ONLY:expected_pubkey:d)',

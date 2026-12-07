@@ -228,29 +228,19 @@ def _mass(doc: Doc, *, require_pqc: bool = False) -> Reason:
         b_digest = compute_bundle_digest(doc)
     except (ValueError, TypeError):
         return "SCHEMA"
+    claimant_pqc_pks, pqc_ident_errs = _collect_claimant_pqc_pubkeys(doc)
     errs, _notes = validate_epistemic_mass_section(
         em,
         identity=ident,
         claimant_pubkeys=sorted(claimant_pks),
         bundle_digest=b_digest,
         content_sha256=c_sha,
+        claimant_pqc_pubkeys=claimant_pqc_pks,
+        require_pqc=require_pqc,
     )
-    if not errs and state != "UNVERIFIED":
-        from .pqc_core import validate_pqc_verifiability_evidence
-
-        claimant_pqc_pks, pqc_ident_errs = _collect_claimant_pqc_pubkeys(doc)
-        if pqc_ident_errs:
-            errs.extend(pqc_ident_errs)
-        else:
-            errs.extend(
-                validate_pqc_verifiability_evidence(
-                    state,
-                    verif,
-                    claimant_pqc_pubkeys=claimant_pqc_pks,
-                    eff_target_digest=str(b_digest or verif.get("bundle_digest") or c_sha or "").strip().lower(),
-                    require_pqc=require_pqc,
-                )
-            )
+    for p_err in pqc_ident_errs:
+        if p_err not in errs:
+            errs.append(p_err)
     if errs:
         blob = " ".join(errs)
         if "PQC_BACKEND_UNAVAILABLE" in blob:
@@ -404,6 +394,8 @@ def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> R
     if scheme == BUNDLE_SIG_SCHEME_V1:
         if require_pqc:
             return "PQC_REQUIRED_DOWNGRADE_REJECTED"
+        if any(sigs.get(k) is not None for k in ("pqc_alg", "pqc_pubkey", "pqc_sig")):
+            return "SIGNATURE"
         try:
             msg = canonical_bundle_signing_bytes(doc)
         except (ValueError, TypeError):
@@ -411,6 +403,8 @@ def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> R
     elif scheme == "":
         if require_pqc:
             return "PQC_REQUIRED_DOWNGRADE_REJECTED"
+        if any(sigs.get(k) is not None for k in ("pqc_alg", "pqc_pubkey", "pqc_sig")):
+            return "SIGNATURE"
         msg = content_sha256.encode("utf-8")
     else:
         return "SIGNATURE"

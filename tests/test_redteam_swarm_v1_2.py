@@ -17,10 +17,14 @@ from veritas_lite.pqc_core import (
     validate_pqc_verifiability_evidence,
 )
 from veritas_lite.stream import (
+    ERR_EQUIVOCATION_POST_EOS,
     ERR_EQUIVOCATION_SAME_SEQ,
+    ERR_TRUNCATED_STREAM,
     STREAM_CHECKPOINT_SCHEME_V1,
+    STREAM_CHECKPOINT_SCHEME_V2,
     StreamError,
     VeritasStream,
+    canonical_checkpoint_bytes_v2,
     detect_equivocation,
     verify_checkpoint,
     verify_equivocation_proof,
@@ -28,6 +32,7 @@ from veritas_lite.stream import (
 )
 from veritas_lite.veritas_ai_bundle import build_ai_bundle
 from veritas_lite.veritas_ai_verify import verify_bundle_dict
+from veritas_lite.veritas_check import check_document
 from veritas_lite.veritas_engine import VerifiabilityState, sign_settlement_evidence
 
 
@@ -305,5 +310,173 @@ def test_iter3_v1_bundle_signature_rejects_smuggled_pqc_fields(tmp_path):
         smuggled["signatures"][field] = val
         errs, _ = verify_bundle_dict(smuggled, content_path=str(target_file), require_envelope_signature=True)
         assert errs, f"v1 bundle signature accepted smuggled signatures.{field}={val!r}"
+
+
+# ── Iteration 4A: Stream Semantics & Verifier/PQC Parity (H1, H4, M2, H2, H3) ──
+
+def test_iter4_h1_honest_close_at_same_seq_not_equivocation():
+    sk = bytes.fromhex("44" * 32)
+    s = VeritasStream("iter4-h1-honest", privkey=sk, checkpoint_interval=2)
+    s.append(b"chunk-0")
+    s.append(b"chunk-1")
+    cp_open = copy.deepcopy(s.checkpoints[-1])
+    assert cp_open["seq"] == 1 and cp_open["is_eos"] is False
+
+    # Honest close at same seq transitions only is_eos: False -> True on identical prefix
+    cp_eos = s.close()
+    assert cp_eos["seq"] == 1 and cp_eos["is_eos"] is True
+    assert cp_eos["tree_root"] == cp_open["tree_root"]
+    assert cp_eos["last_chunk_hash"] == cp_open["last_chunk_hash"]
+
+    assert detect_equivocation(cp_open, cp_eos) is None
+
+    forged_proof = {
+        "schema": "veritas_equivocation_proof_v1",
+        "violation": ERR_EQUIVOCATION_SAME_SEQ,
+        "stream_id": "iter4-h1-honest",
+        "checkpoint_a": cp_open,
+        "checkpoint_b": cp_eos,
+    }
+    ok_forged, errs_forged = verify_equivocation_proof(forged_proof)
+    assert ok_forged is False, f"Honest close was falsely convicted as equivocation: {errs_forged}"
+
+    # Real conflicting history at same seq MUST still emit and verify EQUIVOCATION_SAME_SEQ
+    s_fork = VeritasStream("iter4-h1-honest", privkey=sk, checkpoint_interval=2)
+    s_fork.append(b"chunk-0")
+    s_fork.append(b"chunk-1-FORK")
+    cp_fork = s_fork.close()
+    real_proof = detect_equivocation(cp_open, cp_fork)
+    assert real_proof is not None and real_proof["violation"] == ERR_EQUIVOCATION_SAME_SEQ
+    assert verify_equivocation_proof(real_proof)[0] is True
+
+
+def test_iter4_h4_uncheckpointed_trailing_chunks_rejected_when_require_eos_false():
+    sk = bytes.fromhex("45" * 32)
+    s = VeritasStream("iter4-h4-trailing", privkey=sk, checkpoint_interval=2)
+    payloads = [b"c0", b"c1", b"c2-unsigned-trailing"]
+    for p in payloads:
+        s.append(p)
+    doc_uncheckpointed = s.to_dict()
+    assert doc_uncheckpointed["checkpoints"][-1]["seq"] == 1
+    assert len(doc_uncheckpointed["chunks"]) == 3
+
+    ok, errs = verify_stream(doc_uncheckpointed, payloads=payloads, require_eos=False)
+    assert ok is False, "Accepted uncheckpointed trailing chunk under require_eos=False!"
+    assert any(ERR_TRUNCATED_STREAM in e for e in errs), errs
+
+    # Signing the trailing chunk checkpoint (without EOS) makes require_eos=False pass
+    s.checkpoint(is_eos=False)
+    doc_checkpointed = s.to_dict()
+    assert verify_stream(doc_checkpointed, payloads=payloads, require_eos=False)[0] is True
+    ok_req_eos, errs_req_eos = verify_stream(doc_checkpointed, payloads=payloads, require_eos=True)
+    assert ok_req_eos is False and any(ERR_TRUNCATED_STREAM in e for e in errs_req_eos)
+
+
+def test_iter4_m2_midstream_v1_to_v2_upgrade_rejected():
+    _require_pqc_or_skip()
+    from veritas_lite.crypto_core import sign_schnorr
+    from veritas_lite.pqc_core import PQC_ALG_SLH_DSA_SHA2_128S, encode_pqc_sig_b64, sign_slh_dsa
+
+    sk_bip = bytes.fromhex("46" * 32)
+    kp_pqc = generate_pqc_keypair()
+    sk_pqc = bytes.fromhex(kp_pqc["pqc_privkey_hex"])
+    pk_pqc = kp_pqc["pqc_pubkey"]
+
+    s = VeritasStream("iter4-m2-upgrade", privkey=sk_bip, checkpoint_interval=10)
+    s.append(b"c0")
+    s.checkpoint(is_eos=False)
+    s.append(b"c1")
+    s.close()
+    doc = s.to_dict()
+
+    # Re-sign second checkpoint as v2 -> mid-stream v1 -> v2 scheme switch must be rejected
+    cp1 = copy.deepcopy(doc["checkpoints"][1])
+    cp1["pqc_alg"] = PQC_ALG_SLH_DSA_SHA2_128S
+    cp1["pqc_pubkey"] = pk_pqc
+    cp1["scheme"] = STREAM_CHECKPOINT_SCHEME_V2
+    msg_v2 = canonical_checkpoint_bytes_v2(cp1)
+    cp1["schnorr_hex"] = sign_schnorr(sk_bip, msg_v2).hex()
+    cp1["pqc_sig"] = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
+    doc["checkpoints"][1] = cp1
+
+    ok, errs = verify_stream(doc, payloads=[b"c0", b"c1"], require_eos=True)
+    assert ok is False, f"Accepted mid-stream v1 -> v2 scheme upgrade: {errs}"
+
+
+def test_iter4_h2_unverified_with_pqc_fields_or_claimant_pqc_pubkey_rejected_e2e():
+    _require_pqc_or_skip()
+    sk_bip = bytes.fromhex("47" * 32)
+    pub_bip = xonly_pubkey_from_privkey(sk_bip).hex()
+    pk_pqc = generate_pqc_keypair()["pqc_pubkey"]
+    raw_bytes = b"iter4-h2 payload\n"
+
+    for extra_verif in (
+        {"pqc_alg": "SLH-DSA-SHA2-128s"},
+        {"claimant_pqc_pubkey": "JUNK"},
+        {"claimant_pqc_pubkey": pk_pqc},
+    ):
+        bundle = build_ai_bundle(
+            content_bytes=raw_bytes,
+            ai_claim="iter4 h2 claim",
+            identity={"pubkey_xonly": pub_bip, "key_type": "bip340-untweaked-xonly"},
+            sign_privkey=sk_bip,
+        )
+        bundle["content_utf8"] = raw_bytes.decode("utf-8")
+        # Rebuild after updating m_verifiability with injected PQC fields so Layer 1 signature is valid
+        mutated_em = copy.deepcopy(bundle["epistemic_mass"])
+        mutated_em["m_verifiability"].update(extra_verif)
+        resigned = build_ai_bundle(
+            content_bytes=raw_bytes,
+            ai_claim="iter4 h2 claim",
+            identity={"pubkey_xonly": pub_bip, "key_type": "bip340-untweaked-xonly"},
+            epistemic_mass=mutated_em,
+            sign_privkey=sk_bip,
+        )
+        resigned["content_utf8"] = raw_bytes.decode("utf-8")
+
+        errs, _ = verify_bundle_dict(resigned, require_envelope_signature=True)
+        assert errs, f"verify_bundle_dict accepted UNVERIFIED with {extra_verif!r}"
+        ok_chk, reason_chk = check_document(resigned)
+        assert ok_chk is False, f"check_document accepted UNVERIFIED with {extra_verif!r}: {reason_chk}"
+
+
+def test_iter4_h3_veritas_check_rejects_v1_and_empty_scheme_pqc_smuggling():
+    from veritas_lite.crypto_core import sign_schnorr
+
+    sk_bip = bytes.fromhex("48" * 32)
+    pub_bip = xonly_pubkey_from_privkey(sk_bip).hex()
+    raw_bytes = b"iter4-h3 smuggling payload\n"
+
+    bundle_v1 = build_ai_bundle(
+        content_bytes=raw_bytes,
+        ai_claim="iter4 h3 claim",
+        identity={"pubkey_xonly": pub_bip, "key_type": "bip340-untweaked-xonly"},
+        sign_privkey=sk_bip,
+    )
+    bundle_v1["content_utf8"] = raw_bytes.decode("utf-8")
+    assert verify_bundle_dict(bundle_v1, require_envelope_signature=True)[0] == []
+    assert check_document(bundle_v1) == (True, None)
+
+    for pqc_field, val in (
+        ("pqc_alg", "SLH-DSA-SHA2-128s"),
+        ("pqc_pubkey", "ab" * 32),
+        ("pqc_sig", ""),
+    ):
+        smuggled_v1 = copy.deepcopy(bundle_v1)
+        smuggled_v1["signatures"][pqc_field] = val
+        assert check_document(smuggled_v1) == (False, "SIGNATURE"), (
+            f"check_document accepted v1 signature with smuggled signatures.{pqc_field}={val!r}"
+        )
+        assert verify_bundle_dict(smuggled_v1, require_envelope_signature=True)[0]
+
+    # Empty scheme (legacy raw content_sha256 Schnorr) with smuggled PQC field
+    legacy = copy.deepcopy(bundle_v1)
+    legacy["signatures"] = {
+        "pubkey": pub_bip,
+        "schnorr_hex": sign_schnorr(sk_bip, bundle_v1["content_sha256"].encode("utf-8")).hex(),
+        "pqc_sig": "AA==",
+    }
+    assert check_document(legacy) == (False, "SIGNATURE")
+
 
 

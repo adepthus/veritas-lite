@@ -558,7 +558,7 @@ def verify_stream(
     last_cp_seq = -1
     stream_pubkey: Optional[str] = expected_pubkey.strip().lower() if isinstance(expected_pubkey, str) else None
     stream_pqc_pubkey: Optional[str] = expected_pqc_pubkey.strip() if isinstance(expected_pqc_pubkey, str) else None
-    seen_v2 = False
+    stream_scheme: Optional[str] = None
     for cidx, cp in enumerate(checkpoints):
         ok_cp, cp_errs = verify_checkpoint(cp, require_pqc=require_pqc)
         if not ok_cp:
@@ -575,21 +575,28 @@ def verify_stream(
             )
 
         cp_scheme = str(cp.get("scheme") or "").strip()
+        if stream_scheme is None:
+            stream_scheme = cp_scheme
+        elif cp_scheme != stream_scheme:
+            if stream_scheme == STREAM_CHECKPOINT_SCHEME_V2 and cp_scheme == STREAM_CHECKPOINT_SCHEME_V1:
+                from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+                errs.append(
+                    f"checkpoints[{cidx}]: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
+                    f"mid-stream downgrade from {STREAM_CHECKPOINT_SCHEME_V2} to {cp_scheme}"
+                )
+            else:
+                errs.append(
+                    f"checkpoints[{cidx}]: mid-stream scheme switch from {stream_scheme} to {cp_scheme} rejected"
+                )
+
         if cp_scheme == STREAM_CHECKPOINT_SCHEME_V2:
-            seen_v2 = True
             cp_pqc_pk = cp.get("pqc_pubkey")
             if stream_pqc_pubkey is None:
                 stream_pqc_pubkey = cp_pqc_pk
             elif cp_pqc_pk != stream_pqc_pubkey:
                 errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch")
-        elif seen_v2:
-            from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
-
-            errs.append(
-                f"checkpoints[{cidx}]: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
-                f"mid-stream downgrade from {STREAM_CHECKPOINT_SCHEME_V2} to {cp_scheme}"
-            )
-        elif stream_pqc_pubkey is not None:
+        elif stream_pqc_pubkey is not None and cp_scheme == stream_scheme:
             errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch (expected PQC checkpoint)")
 
         cseq = cp["seq"]
@@ -616,6 +623,11 @@ def verify_stream(
         errs.append(f"{ERR_EQUIVOCATION_POST_EOS}: chunks appended after EOS seq={seen_eos_seq}")
     if require_eos and seen_eos_seq != final_seq:
         errs.append(f"{ERR_TRUNCATED_STREAM}: missing terminal EOS checkpoint at final seq={final_seq}")
+    elif last_cp_seq != final_seq:
+        errs.append(
+            f"{ERR_TRUNCATED_STREAM}: uncheckpointed trailing chunks after last checkpoint seq={last_cp_seq} "
+            f"(final seq={final_seq})"
+        )
 
     return (len(errs) == 0), errs
 
@@ -656,7 +668,6 @@ def detect_equivocation(
     if first["seq"] == second["seq"]:
         if (
             first["tree_root"] != second["tree_root"]
-            or first["is_eos"] != second["is_eos"]
             or first["last_chunk_hash"] != second["last_chunk_hash"]
         ):
             return {
@@ -738,7 +749,6 @@ def verify_equivocation_proof(
             return False, ["EQUIVOCATION_SAME_SEQ requires checkpoint_a.seq == checkpoint_b.seq"]
         if (
             first["tree_root"] == second["tree_root"]
-            and first["is_eos"] == second["is_eos"]
             and first["last_chunk_hash"] == second["last_chunk_hash"]
         ):
             return False, ["no conflicting state found for EQUIVOCATION_SAME_SEQ"]

@@ -350,6 +350,7 @@ def evidence_has_pqc_fields(ev: Dict[str, Any]) -> bool:
         "verifier_pqc_sigs",
         "quorum_pqc_pubkeys",
         "quorum_pqc_sigs",
+        "claimant_pqc_pubkey",
         "challenger_pqc_pubkey",
         "challenger_pqc_sig",
     )
