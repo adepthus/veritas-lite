@@ -17,6 +17,7 @@ from veritas_lite.stream import (
     detect_equivocation,
     verify_checkpoint,
     verify_equivocation_proof,
+    verify_stream,
 )
 
 
@@ -107,3 +108,78 @@ def test_iter1_checkpoint_nonfinite_anchor_before_ots_fails_closed():
         bad_cp["anchor_before_ots"] = bad_anchor
         ok, errs = verify_checkpoint(bad_cp)
         assert ok is False and errs
+
+
+# ── Iteration 2: Multi-Signer Stream Hijack, Mid-Stream Downgrade & Bool Seq ─
+
+def test_iter2_stream_rejects_mixed_curator_hijack():
+    alice_sk = bytes.fromhex("31" * 32)
+    mallory_sk = bytes.fromhex("32" * 32)
+
+    s_alice = VeritasStream("hijack-log", privkey=alice_sk, checkpoint_interval=1)
+    s_alice.append(b"alice-0")
+
+    # Mallory continues the exact chunk hash chain under Mallory's key and closes EOS
+    s_mallory = VeritasStream("hijack-log", privkey=mallory_sk, checkpoint_interval=1)
+    s_mallory.append(b"alice-0")
+    s_mallory.append(b"mallory-injected-eos")
+    cp_mallory_eos = s_mallory.close()
+
+    doc = s_alice.to_dict()
+    doc["chunks"].append(dict(s_mallory.chunks[1]))
+    doc["checkpoints"].append(cp_mallory_eos)
+
+    ok, errs = verify_stream(doc, require_eos=True)
+    assert ok is False and any("inconsistent" in e or "pubkey" in e for e in errs)
+
+
+def test_iter2_stream_rejects_midstream_pqc_downgrade_and_pqc_key_swap():
+    _require_pqc_or_skip()
+
+    curator_bip = bytes.fromhex("33" * 32)
+    pqc_kp1 = generate_pqc_keypair()
+    pqc_sk1 = bytes.fromhex(pqc_kp1["pqc_privkey_hex"])
+    pqc_kp2 = generate_pqc_keypair()
+    pqc_sk2 = bytes.fromhex(pqc_kp2["pqc_privkey_hex"])
+
+    # Stream 1: v2 cp0 -> v1 cp1 downgrade mid-stream
+    s_v2 = VeritasStream("pqc-downgrade", privkey=curator_bip, pqc_privkey=pqc_sk1, checkpoint_interval=1)
+    s_v2.append(b"m0")
+    s_v1 = VeritasStream("pqc-downgrade", privkey=curator_bip, checkpoint_interval=10)
+    s_v1.append(b"m0")
+    s_v1.append(b"m1")
+    cp_v1_eos = s_v1.close()
+
+    downgraded = s_v2.to_dict()
+    downgraded["chunks"].append(dict(s_v1.chunks[1]))
+    downgraded["checkpoints"].append(cp_v1_eos)
+    ok_d, errs_d = verify_stream(downgraded, require_eos=True, require_pqc=False)
+    assert ok_d is False and any(PQC_REQUIRED_DOWNGRADE_REJECTED in e for e in errs_d)
+
+    # Stream 2: v2(pqc_kp1) cp0 -> v2(pqc_kp2) cp1 PQC key swap mid-stream
+    s_swap = VeritasStream("pqc-swap", privkey=curator_bip, pqc_privkey=pqc_sk2, checkpoint_interval=10)
+    s_swap.append(b"m0")
+    s_swap.append(b"m1")
+    cp_swap_eos = s_swap.close()
+
+    s_v2_base = VeritasStream("pqc-swap", privkey=curator_bip, pqc_privkey=pqc_sk1, checkpoint_interval=1)
+    s_v2_base.append(b"m0")
+    swapped = s_v2_base.to_dict()
+    swapped["chunks"].append(dict(s_swap.chunks[1]))
+    swapped["checkpoints"].append(cp_swap_eos)
+    ok_s, errs_s = verify_stream(swapped, require_eos=True, require_pqc=False)
+    assert ok_s is False and any("pqc_pubkey" in e for e in errs_s)
+
+
+def test_iter2_stream_rejects_bool_seq_type_confusion():
+    sk = bytes.fromhex("34" * 32)
+    s = VeritasStream("bool-seq", privkey=sk, checkpoint_interval=10)
+    s.append(b"c0")
+    s.append(b"c1")
+    s.close()
+    doc = s.to_dict()
+    doc["chunks"][0]["seq"] = False
+    doc["chunks"][1]["seq"] = True
+    ok, errs = verify_stream(doc, require_eos=True)
+    assert ok is False and errs
+

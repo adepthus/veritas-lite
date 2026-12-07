@@ -518,8 +518,9 @@ def verify_stream(
         if not isinstance(ch, Mapping):
             errs.append(f"chunks[{idx}] must be a JSON object")
             break
-        if ch.get("seq") != idx:
-            errs.append(f"chunks[{idx}].seq={ch.get('seq')!r} expected {idx} (missing or reordered chunk)")
+        raw_seq = ch.get("seq")
+        if isinstance(raw_seq, bool) or type(raw_seq) is not int or raw_seq != idx:
+            errs.append(f"chunks[{idx}].seq={raw_seq!r} expected integer {idx} (missing, boolean, or reordered chunk)")
             break
         if ch.get("prev_chunk_hash") != prev_hash:
             errs.append(f"chunks[{idx}].prev_chunk_hash discontinuity")
@@ -555,6 +556,9 @@ def verify_stream(
 
     seen_eos_seq: Optional[int] = None
     last_cp_seq = -1
+    stream_pubkey: Optional[str] = expected_pubkey.strip().lower() if isinstance(expected_pubkey, str) else None
+    stream_pqc_pubkey: Optional[str] = expected_pqc_pubkey.strip() if isinstance(expected_pqc_pubkey, str) else None
+    seen_v2 = False
     for cidx, cp in enumerate(checkpoints):
         ok_cp, cp_errs = verify_checkpoint(cp, require_pqc=require_pqc)
         if not ok_cp:
@@ -563,10 +567,30 @@ def verify_stream(
         if cp["stream_id"] != stream_id:
             errs.append(f"checkpoints[{cidx}].stream_id mismatch")
             continue
-        if expected_pubkey is not None and cp["pubkey"] != expected_pubkey.strip().lower():
-            errs.append(f"checkpoints[{cidx}].pubkey mismatch")
-        if expected_pqc_pubkey is not None and cp.get("pqc_pubkey") != expected_pqc_pubkey:
-            errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch")
+        if stream_pubkey is None:
+            stream_pubkey = cp["pubkey"]
+        elif cp["pubkey"] != stream_pubkey:
+            errs.append(
+                f"checkpoints[{cidx}].pubkey mismatch (inconsistent curator signer)"
+            )
+
+        cp_scheme = str(cp.get("scheme") or "").strip()
+        if cp_scheme == STREAM_CHECKPOINT_SCHEME_V2:
+            seen_v2 = True
+            cp_pqc_pk = cp.get("pqc_pubkey")
+            if stream_pqc_pubkey is None:
+                stream_pqc_pubkey = cp_pqc_pk
+            elif cp_pqc_pk != stream_pqc_pubkey:
+                errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch")
+        elif seen_v2:
+            from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+            errs.append(
+                f"checkpoints[{cidx}]: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
+                f"mid-stream downgrade from {STREAM_CHECKPOINT_SCHEME_V2} to {cp_scheme}"
+            )
+        elif stream_pqc_pubkey is not None:
+            errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch (expected PQC checkpoint)")
 
         cseq = cp["seq"]
         if cseq <= last_cp_seq:
