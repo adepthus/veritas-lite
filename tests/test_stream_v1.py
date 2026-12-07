@@ -169,9 +169,10 @@ def test_equivocation_inconsistent_history_and_anti_framing():
     honest_cp1 = honest_ext.close()
     assert detect_equivocation(honest_cp0, honest_cp1, stream_b=honest_ext.to_dict()) is None
 
-    # Forked history IS caught & proven self-verifiably:
+    # Forked history IS caught & proven self-verifiably in O(log N):
     proof = detect_equivocation(cp_a, cp_b, stream_b=doc_b)
     assert proof is not None and proof["violation"] == ERR_EQUIVOCATION_INCONSISTENT_HISTORY
+    assert "second_leaf_hashes" not in proof and "actual_prefix_root" in proof
     assert verify_equivocation_proof(proof) == (True, [])
 
     # Anti-framing 1: Forged signature on cp_b -> REJECTED fail-closed
@@ -194,7 +195,7 @@ def test_equivocation_inconsistent_history_and_anti_framing():
         "stream_id": "forked-log",
         "checkpoint_a": honest_cp0,
         "checkpoint_b": honest_cp1,
-        "second_leaf_hashes": [ch["chunk_hash"] for ch in honest_ext.chunks],
+        "actual_prefix_root": honest_cp0["tree_root"],
         "consistency_proof": honest_ext.consistency_proof(2, 3)["proof"],
     }
     assert verify_equivocation_proof(fake_acc)[0] is False

@@ -370,7 +370,6 @@ def sign_challenge_evidence_v2(
 ) -> Dict[str, Any]:
     """Create a hybrid BIP-340 + SLH-DSA-SHA2-128s CHALLENGED evidence payload."""
     from .crypto_core import sign_schnorr, xonly_pubkey_from_privkey
-    from ._engine.attestation import canonical_challenge_message
     from ._engine.constants import _has_control_chars, _is_hex64
 
     if _has_control_chars(challenge_txid) or _has_control_chars(counter_seal_id):
@@ -395,17 +394,16 @@ def sign_challenge_evidence_v2(
         pqc_pub_hex = derived_pub_hex
 
     pub_hex = xonly_pubkey_from_privkey(challenger_privkey).hex()
-    msg_v1 = canonical_challenge_message(target, ref)
     msg_v2 = canonical_challenge_message_v2(target, ref)
 
-    sig_v1 = sign_schnorr(challenger_privkey, msg_v1).hex()
+    sig_bip = sign_schnorr(challenger_privkey, msg_v2).hex()
     sig_pqc = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
 
     out: Dict[str, Any] = {
         "attestation_scheme": CHALLENGE_ATTESTATION_SCHEME_V2,
         "pqc_alg": PQC_ALG_SLH_DSA_SHA2_128S,
         "challenger_pubkey": pub_hex,
-        "challenger_sig": sig_v1,
+        "challenger_sig": sig_bip,
         "challenger_pqc_pubkey": pqc_pub_hex,
         "challenger_pqc_sig": sig_pqc,
     }
@@ -437,7 +435,6 @@ def sign_settlement_evidence_v2(
 ) -> Dict[str, Any]:
     """Create a hybrid BIP-340 + SLH-DSA-SHA2-128s SETTLED_* evidence payload."""
     from .crypto_core import sign_schnorr, xonly_pubkey_from_privkey
-    from ._engine.attestation import canonical_settlement_message
     from ._engine.constants import (
         MIN_CONSENSUS_WINDOW_BLOCKS,
         SETTLED_VERIFIABILITY_STATES,
@@ -465,9 +462,6 @@ def sign_settlement_evidence_v2(
             raise ValueError("window_blocks must be an integer, not bool")
         eff_window = int(MIN_CONSENSUS_WINDOW_BLOCKS if window_blocks is None else window_blocks)
 
-    msg_v1 = canonical_settlement_message(
-        st, target, mechanism, evidence_ref, resolution_hash, window_blocks=eff_window
-    )
     msg_v2 = canonical_settlement_message_v2(
         st, target, mechanism, evidence_ref, resolution_hash, window_blocks=eff_window
     )
@@ -477,7 +471,7 @@ def sign_settlement_evidence_v2(
     for pk_bytes in signer_privkeys:
         pub_hex = xonly_pubkey_from_privkey(pk_bytes).hex()
         pubkeys.append(pub_hex)
-        sigs[pub_hex] = sign_schnorr(pk_bytes, msg_v1).hex()
+        sigs[pub_hex] = sign_schnorr(pk_bytes, msg_v2).hex()
 
     pqc_pubkeys: List[str] = []
     pqc_sigs: Dict[str, str] = {}

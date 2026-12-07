@@ -204,7 +204,14 @@ def validate_verifiability_evidence(
                 from ..crypto_core import verify_schnorr
 
                 ref = challenge_txid or counter_seal_id
-                msg = canonical_challenge_message(eff_target_digest, ref)
+                raw_scheme = ev.get("attestation_scheme")
+                att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
+                if att_scheme == "veritas/challenge/v2":
+                    from ..pqc_core import canonical_challenge_message_v2
+
+                    msg = canonical_challenge_message_v2(eff_target_digest, ref)
+                else:
+                    msg = canonical_challenge_message(eff_target_digest, ref)
                 try:
                     ok = verify_schnorr(bytes.fromhex(challenger_pk), msg, bytes.fromhex(challenger_sig))
                 except Exception as exc:
@@ -247,7 +254,14 @@ def validate_verifiability_evidence(
             elif not _is_hex64(eff_target_digest):
                 errs.append("epistemic_mass.m_verifiability: SETTLED_BY_ORACLE cryptographic verification requires 64-hex bundle_digest (or content_sha256)")
             else:
-                msg = canonical_settlement_message(state, eff_target_digest, mechanism, evidence_ref, res_hash)
+                raw_scheme = ev.get("attestation_scheme")
+                att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
+                if att_scheme == "veritas/settle/v2":
+                    from ..pqc_core import canonical_settlement_message_v2
+
+                    msg = canonical_settlement_message_v2(state, eff_target_digest, mechanism, evidence_ref, res_hash)
+                else:
+                    msg = canonical_settlement_message(state, eff_target_digest, mechanism, evidence_ref, res_hash)
                 errs.extend(_verify_independent_sigs(
                     independent_pks=independent, raw_sigs=ev.get("verifier_sigs"),
                     message=msg, field_name="verifier_sigs", required_count=req_signers,
@@ -288,10 +302,21 @@ def validate_verifiability_evidence(
                 elif not _is_hex64(eff_target_digest):
                     errs.append("epistemic_mass.m_verifiability: SETTLED_BY_CONSENSUS cryptographic verification requires 64-hex bundle_digest (or content_sha256)")
                 else:
-                    msg = canonical_settlement_message(
-                        state, eff_target_digest, mechanism, evidence_ref, "",
-                        window_blocks=raw_window if valid_window_int else None,
-                    )
+                    raw_scheme = ev.get("attestation_scheme")
+                    att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
+                    eff_win = raw_window if valid_window_int else None
+                    if att_scheme == "veritas/settle/v2":
+                        from ..pqc_core import canonical_settlement_message_v2
+
+                        msg = canonical_settlement_message_v2(
+                            state, eff_target_digest, mechanism, evidence_ref, "",
+                            window_blocks=eff_win,
+                        )
+                    else:
+                        msg = canonical_settlement_message(
+                            state, eff_target_digest, mechanism, evidence_ref, "",
+                            window_blocks=eff_win,
+                        )
                     errs.extend(_verify_independent_sigs(
                         independent_pks=independent, raw_sigs=ev.get("quorum_sigs"),
                         message=msg, field_name="quorum_sigs", required_count=MIN_QUORUM_INDEPENDENT_SIGNERS,

@@ -54,6 +54,7 @@ STREAM_EPISTEMIC_NOTICE = (
 
 _LOWER_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _LOWER_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+MAX_CONSISTENCY_PROOF_LEN = 128
 
 
 class StreamError(ValueError):
@@ -719,7 +720,7 @@ def detect_equivocation(
                 "stream_id": first["stream_id"],
                 "checkpoint_a": dict(first),
                 "checkpoint_b": dict(second),
-                "second_leaf_hashes": leaf_hexes,
+                "actual_prefix_root": prefix_root,
                 "consistency_proof": [node.hex() for node in c_proof],
             }
 
@@ -772,28 +773,27 @@ def verify_equivocation_proof(
     if violation == ERR_EQUIVOCATION_INCONSISTENT_HISTORY:
         if first["seq"] >= second["seq"]:
             return False, ["EQUIVOCATION_INCONSISTENT_HISTORY requires seq_a < seq_b"]
-        leaf_hexes = proof_doc.get("second_leaf_hashes")
-        if not isinstance(leaf_hexes, list) or len(leaf_hexes) != second["tree_size"]:
-            return False, ["EQUIVOCATION_INCONSISTENT_HISTORY requires second_leaf_hashes matching second.tree_size"]
-        if not all(_is_lower_hex64(h) for h in leaf_hexes):
-            return False, ["second_leaf_hashes must contain only 64-char lowercase hex hashes"]
-        leaf_bytes = [bytes.fromhex(h) for h in leaf_hexes]
-        if compute_merkle_root(leaf_bytes).hex() != second["tree_root"]:
-            return False, ["second_leaf_hashes do not match second.tree_root (anti-framing rejection)"]
-        first_root_b = bytes.fromhex(first["tree_root"])
-        second_root_b = bytes.fromhex(second["tree_root"])
-        prefix_root_b = compute_merkle_root(leaf_bytes[: first["tree_size"]])
-        if prefix_root_b == first_root_b:
+        actual_prefix_root = proof_doc.get("actual_prefix_root")
+        if not _is_lower_hex64(actual_prefix_root):
+            return False, ["EQUIVOCATION_INCONSISTENT_HISTORY requires 64-char lowercase hex actual_prefix_root"]
+        if actual_prefix_root == first["tree_root"]:
             return False, ["histories are consistent — no equivocation proven"]
         raw_cp = proof_doc.get("consistency_proof")
-        if not isinstance(raw_cp, list) or not all(_is_lower_hex64(h) for h in raw_cp):
-            return False, ["consistency_proof must be a list of 64-char lowercase hex hashes"]
+        if (
+            not isinstance(raw_cp, list)
+            or not (1 <= len(raw_cp) <= MAX_CONSISTENCY_PROOF_LEN)
+            or not all(_is_lower_hex64(h) for h in raw_cp)
+        ):
+            return False, [
+                f"consistency_proof must be a non-empty list of <= {MAX_CONSISTENCY_PROOF_LEN} 64-char lowercase hex hashes"
+            ]
         proof_bytes = [bytes.fromhex(h) for h in raw_cp]
-        expected_proof = merkle_consistency_proof(leaf_bytes, first["tree_size"], second["tree_size"])
-        if proof_bytes != expected_proof:
-            return False, ["consistency_proof does not match second_leaf_hashes"]
-        if verify_merkle_consistency_proof(first["tree_size"], second["tree_size"], first_root_b, second_root_b, proof_bytes):
-            return False, ["consistency proof passed — no equivocation proven"]
+        actual_prefix_b = bytes.fromhex(actual_prefix_root)
+        second_root_b = bytes.fromhex(second["tree_root"])
+        if not verify_merkle_consistency_proof(
+            first["tree_size"], second["tree_size"], actual_prefix_b, second_root_b, proof_bytes
+        ):
+            return False, ["consistency_proof does not link actual_prefix_root to second.tree_root (anti-framing rejection)"]
         return True, []
 
     return False, [f"unsupported violation token: {violation!r}"]

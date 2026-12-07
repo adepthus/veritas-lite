@@ -36,7 +36,7 @@
   - `pqc_sig`: strictly canonical whitespace-free ASCII `base64` decoding to exactly `7,856` bytes (`10,476` characters; ~33% smaller JSON than hex)
 
 ### 2.2 Hybrid External Attestations & Dual Anti-Self-Certification (OR)
-- Domains: `veritas/settle/v2` (canonical JSON preceded by `"veritas/settle/v2\n"`) and `veritas/challenge/v2` (preceded by `"veritas/challenge/v2\n"`).
+- Domains: `veritas/settle/v2` (canonical JSON preceded by `"veritas/settle/v2\n"`) and `veritas/challenge/v2` (preceded by `"veritas/challenge/v2\n"`). Both `BIP-340` and `SLH-DSA-SHA2-128s` signatures in `v2` attestations sign the domain-separated `v2` preimage (`msg_v2`), so stripping PQC fields or `attestation_scheme` to forge a `v1` downgrade invalidates the classical `BIP-340` signature as well — even when `require_pqc=False`.
 - **Dual Anti-Self-Certification (`OR`, never `AND`):** If ANY verifier/quorum/challenger `BIP-340` key matches a claimant `BIP-340` key **OR** ANY verifier/quorum/challenger `SLH-DSA` key matches a claimant `pqc_pubkey`, verification MUST fail closed with `SELF_CERTIFIED`. Swapping only one key of the hybrid pair cannot bypass the rule.
 
 ### 2.3 Fail-Closed Policy & Zero Downgrade

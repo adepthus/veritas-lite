@@ -553,6 +553,7 @@ class VeritasToolGate:
         *,
         ai_claim: str = "",
         extra: Optional[Dict[str, Any]] = None,
+        sign_pqc_privkey: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """Build and write a two-layer signed `veritas_ai_bundle_v1` over the chain file."""
         with self._lock:
@@ -564,6 +565,7 @@ class VeritasToolGate:
                 ai_claim=ai_claim or f"Pre-execution gated agent flight recorder ({count} steps)",
                 sign_privkey=self._privkey,
                 extra=extra,
+                sign_pqc_privkey=sign_pqc_privkey,
             )
             write_ai_bundle(bundle, out_path)
             return bundle

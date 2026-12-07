@@ -140,6 +140,7 @@ def build_epistemic_mass_section(
     claimant_pubkey: Optional[str] = None,
     bundle_digest: Optional[str] = None,
     content_sha256: Optional[str] = None,
+    claimant_pqc_pubkeys: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build canonical two-component `epistemic_mass` section for `veritas_ai_bundle_v1`.
 
@@ -182,7 +183,7 @@ def build_epistemic_mass_section(
     return _enforce_builder_pqc_verifiability(
         em.to_dict(),
         verifiability_evidence=verifiability_evidence,
-        claimant_pqc_pubkeys=[],
+        claimant_pqc_pubkeys=list(claimant_pqc_pubkeys or []),
         bundle_digest=bundle_digest,
         content_sha256=content_sha256,
     )
@@ -321,6 +322,12 @@ def build_ai_bundle(
     b_digest = compute_bundle_digest(bundle)
 
     if epistemic_mass is None:
+        claimant_pqc_list: List[str] = []
+        raw_ident_pqc = eff_identity.get("pqc_pubkey")
+        if isinstance(raw_ident_pqc, str) and raw_ident_pqc.strip():
+            claimant_pqc_list.append(raw_ident_pqc.strip())
+        if pqc_pub_hex and pqc_pub_hex not in claimant_pqc_list:
+            claimant_pqc_list.append(pqc_pub_hex)
         epistemic_mass = build_epistemic_mass_section(
             seal=eff_seal,
             l1=eff_l1,
@@ -333,21 +340,8 @@ def build_ai_bundle(
             ).strip() or None,
             bundle_digest=b_digest,
             content_sha256=(sha or "").lower() or None,
+            claimant_pqc_pubkeys=claimant_pqc_list or None,
         )
-        claimant_pqc_list: List[str] = []
-        raw_ident_pqc = eff_identity.get("pqc_pubkey")
-        if isinstance(raw_ident_pqc, str) and raw_ident_pqc.strip():
-            claimant_pqc_list.append(raw_ident_pqc.strip())
-        if pqc_pub_hex and pqc_pub_hex not in claimant_pqc_list:
-            claimant_pqc_list.append(pqc_pub_hex)
-        if claimant_pqc_list:
-            _enforce_builder_pqc_verifiability(
-                epistemic_mass,
-                verifiability_evidence=verifiability_evidence,
-                claimant_pqc_pubkeys=claimant_pqc_list,
-                bundle_digest=b_digest,
-                content_sha256=(sha or "").lower() or None,
-            )
     bundle["epistemic_mass"] = epistemic_mass
 
     if sign_privkey is not None and sha and signer_pub_hex:

@@ -450,7 +450,7 @@ def create_quarantine_vote(
 def verify_quarantine_vote(
     vote: QuarantineVote,
     *,
-    roster: Mapping[str, Any],
+    roster: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bool, str]:
     if not isinstance(vote, QuarantineVote):
         return False, "expected QuarantineVote instance"
@@ -470,14 +470,15 @@ def verify_quarantine_vote(
     if v_pub == t_pub:
         return False, "self-voting on quarantine is forbidden"
 
-    op_pub = str(roster.get("operator_pubkey") or "").strip().lower()
-    is_op = bool(op_pub and v_pub == op_pub)
-    if not is_op:
-        member = get_member_by_pubkey(roster, v_pub)
-        if member is None:
-            return False, f"unauthorized or revoked voter_pubkey {v_pub[:16]}..."
-        if member["robot_id"] != v_id:
-            return False, "voter_id does not match fleet roster"
+    if roster is not None:
+        op_pub = str(roster.get("operator_pubkey") or "").strip().lower()
+        is_op = bool(op_pub and v_pub == op_pub)
+        if not is_op:
+            member = get_member_by_pubkey(roster, v_pub)
+            if member is None:
+                return False, f"unauthorized or revoked voter_pubkey {v_pub[:16]}..."
+            if member["robot_id"] != v_id:
+                return False, "voter_id does not match fleet roster"
 
     if not verify_bip340_domain(v_pub, QUARANTINE_VOTE_DOMAIN, vote.signing_payload(), sig):
         return False, "QuarantineVote BIP-340 signature INVALID"

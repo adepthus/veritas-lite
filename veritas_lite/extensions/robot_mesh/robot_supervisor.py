@@ -207,7 +207,9 @@ class RobotNodeSupervisor:
                             raise PreExecutionGateError(
                                 f"Corrupt persisted TipGossip at {self.observed_tips_path}:{line_no}: {exc}"
                             ) from exc
-                        ok_tip, tip_err = verify_tip_gossip(tip, roster=self.fleet_roster)
+                        # Historical persisted tips only verify cryptographic signature integrity;
+                        # active roster/revocation checks apply to live gossip & quorum evaluation.
+                        ok_tip, tip_err = verify_tip_gossip(tip, roster=None)
                         if not ok_tip:
                             raise PreExecutionGateError(
                                 f"Invalid persisted TipGossip at {self.observed_tips_path}:{line_no}: {tip_err}"
@@ -245,10 +247,12 @@ class RobotNodeSupervisor:
                                 raise PreExecutionGateError(
                                     f"Malformed QuarantineVote at {self.quarantine_log_path}:{line_no}: {exc}"
                                 ) from exc
-                            ok_v, v_err = verify_quarantine_vote(vote, roster=self.fleet_roster)
+                            # Historical votes check signature integrity; live roster/revocation
+                            # membership is enforced when evaluate_quarantine_decision runs.
+                            ok_v, v_err = verify_quarantine_vote(vote, roster=None)
                             if not ok_v:
                                 raise PreExecutionGateError(
-                                    f"Invalid QuarantineVote signature/roster at {self.quarantine_log_path}:{line_no}: {v_err}"
+                                    f"Invalid QuarantineVote signature at {self.quarantine_log_path}:{line_no}: {v_err}"
                                 )
                             key = self._vote_dedup_key(vote)
                             if key not in self._seen_vote_keys:
@@ -498,6 +502,23 @@ class RobotNodeSupervisor:
                 )
                 if self._register_valid_vote(vote):
                     _append_jsonl_locked(self.quarantine_log_path, vote.to_dict())
+                decision = evaluate_quarantine_decision(
+                    self._quarantine_votes,
+                    self.fleet_roster,
+                    peer_pk,
+                    expected_operator_pubkey=self.operator_pubkey,
+                )
+                if decision.quarantined:
+                    _append_jsonl_locked(
+                        self.quarantine_log_path,
+                        {
+                            "target_pubkey": decision.target_pubkey,
+                            "quarantined": decision.quarantined,
+                            "approving_pubkeys": decision.approving_pubkeys,
+                            "triggered_by_operator": decision.triggered_by_operator,
+                        },
+                    )
+                    self.isolated_peers.add(peer_pk)
                 return None, proof, vote
 
             if key not in self._observed_tips:

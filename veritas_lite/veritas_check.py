@@ -260,6 +260,8 @@ def _mass(doc: Doc, *, require_pqc: bool = False) -> Reason:
             or "bundle_digest" in blob
             or "alias mismatch" in blob
             or "key_type" in blob
+            or "pqc_alg" in blob
+            or "pqc_pubkey" in blob
         ):
             return "SIGNATURE"
         return "SCHEMA"

@@ -36,7 +36,7 @@ $$\frac{\partial M_{\text{verifiability}}}{\partial M_{\text{irreversibility}}} 
 A pure offline verifier `verify_equivocation_proof(proof)` rejects false accusations (`anti-framing`: both embedded checkpoint signatures MUST verify cryptographically!) and convicts a curator whose signer (`pubkey` OR `pqc_pubkey`) issued:
 - **`EQUIVOCATION_SAME_SEQ`:** two valid checkpoints at `seq_a == seq_b` with differing `tree_root` or `last_chunk_hash` (an honest `close()` transitioning `is_eos: False -> True` at identical `(seq, tree_root, last_chunk_hash)` is a valid lifecycle closure, not equivocation).
 - **`EQUIVOCATION_POST_EOS`:** two valid checkpoints with `seq_a < seq_b` where `cp_a.is_eos == True`.
-- **`EQUIVOCATION_INCONSISTENT_HISTORY`:** two valid checkpoints with `seq_a < seq_b` together with `second_leaf_hashes` committing to `cp_b.tree_root` whose prefix root fails to match `cp_a.tree_root` and fails RFC 6962 consistency proof verification.
+- **`EQUIVOCATION_INCONSISTENT_HISTORY`:** two valid checkpoints with `seq_a < seq_b` together with compact $O(\log N)$ `actual_prefix_root` (`!= cp_a.tree_root`) and an RFC 6962 `consistency_proof` proving that `(cp_a.tree_size, actual_prefix_root)` is the unique committed prefix of `(cp_b.tree_size, cp_b.tree_root)`.
 
 ---
 

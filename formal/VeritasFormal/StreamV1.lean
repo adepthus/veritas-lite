@@ -98,6 +98,7 @@ structure StreamSignedEvent where
 -/
 structure StreamCryptoAssumptions where
   merkleRoot : List Digest → Digest
+  verifyConsistency : Nat → Nat → Digest → Digest → List Digest → Bool
   verifyBip340 : PubKey → StreamSignedMessage → Sig → Bool
   verifyPqc : PubKey → StreamSignedMessage → Sig → Bool
   pqcBackendAvailable : Bool
@@ -220,7 +221,8 @@ structure EquivocationProof where
   violation : EquivocationViolation
   checkpointA : StreamCheckpoint
   checkpointB : StreamCheckpoint
-  secondLeafHashes : List Digest
+  actualPrefixRoot : Digest
+  consistencyProof : List Digest
   deriving DecidableEq, Repr
 
 def sameCuratorSigner (cpA cpB : StreamCheckpoint) : Bool :=
@@ -259,9 +261,10 @@ def verifyEquivocationProof
         decide (first.seq < second.seq) && first.isEos
     | .inconsistentHistory =>
         decide (first.seq < second.seq) &&
-        (proof.secondLeafHashes.length == second.treeSize) &&
-        (ca.merkleRoot proof.secondLeafHashes == second.treeRoot) &&
-        (ca.merkleRoot (proof.secondLeafHashes.take first.treeSize) != first.treeRoot)
+        (proof.actualPrefixRoot != first.treeRoot) &&
+        (!proof.consistencyProof.isEmpty) &&
+        ca.verifyConsistency first.treeSize second.treeSize
+          proof.actualPrefixRoot second.treeRoot proof.consistencyProof
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- Helper Lemmas (Constructive, Zero Classical.choice)
@@ -666,9 +669,10 @@ def conflictingOrderedCheckpoints
   (proof.violation = .postEos ∧ first.seq < second.seq ∧ first.isEos = true) ∨
   (proof.violation = .inconsistentHistory ∧
     first.seq < second.seq ∧
-    proof.secondLeafHashes.length = second.treeSize ∧
-    ca.merkleRoot proof.secondLeafHashes = second.treeRoot ∧
-    ca.merkleRoot (proof.secondLeafHashes.take first.treeSize) ≠ first.treeRoot)
+    proof.actualPrefixRoot ≠ first.treeRoot ∧
+    proof.consistencyProof.isEmpty = false ∧
+    ca.verifyConsistency first.treeSize second.treeSize
+      proof.actualPrefixRoot second.treeRoot proof.consistencyProof = true)
 
 theorem stream_equivocation_anti_framing
     (ca : StreamCryptoAssumptions) (requirePqc : Bool) (proof : EquivocationProof)
@@ -734,7 +738,7 @@ theorem stream_equivocation_anti_framing
                     right; left
                     exact ⟨hViol, hVer⟩
                 | inconsistentHistory =>
-                    simp only [hViol, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, bne_iff_ne] at hVer
+                    simp only [hViol, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne] at hVer
                     right; right
                     exact ⟨hViol, hVer.1.1.1, hVer.1.1.2, hVer.1.2, hVer.2⟩
               · simp only [hOrd, if_false] at hVer ⊢
@@ -748,7 +752,7 @@ theorem stream_equivocation_anti_framing
                     right; left
                     exact ⟨hViol, hVer⟩
                 | inconsistentHistory =>
-                    simp only [hViol, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, bne_iff_ne] at hVer
+                    simp only [hViol, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne] at hVer
                     right; right
                     exact ⟨hViol, hVer.1.1.1, hVer.1.1.2, hVer.1.2, hVer.2⟩
 
@@ -945,6 +949,9 @@ private def witnessStreamMerkleRoot : List Digest → Digest
 
 private def witnessStreamCA : StreamCryptoAssumptions where
   merkleRoot := witnessStreamMerkleRoot
+  verifyConsistency := fun m n prefRoot secRoot pf =>
+    (m == 1 && n == 2 && prefRoot == "root_h0_rewritten" && secRoot == "root_h0_h1" && pf == ["h1"]) ||
+    (m == 1 && n == 2 && prefRoot == "root_h0" && secRoot == "root_h0_h1" && pf == ["h1"])
   verifyBip340 := fun pk msg sig =>
     (pk == "pk_curator" &&
       ((msg == checkpointMsg wCpV1Open && sig == "sig_bip_v1_open") ||
@@ -1003,7 +1010,8 @@ theorem non_vacuity_stream_honest_close :
       , violation := .sameSeq
       , checkpointA := wCpV1Open
       , checkpointB := wCpV1Eos
-      , secondLeafHashes := []
+      , actualPrefixRoot := ""
+      , consistencyProof := []
       } = false := by
   decide
 
@@ -1014,8 +1022,33 @@ theorem non_vacuity_stream_equivocation_accepted :
       , violation := .sameSeq
       , checkpointA := wCpV1Open
       , checkpointB := wCpV1Fork
-      , secondLeafHashes := []
+      , actualPrefixRoot := ""
+      , consistencyProof := []
       } = true := by
+  decide
+
+/-- Positive witness for O(log N) `EQUIVOCATION_INCONSISTENT_HISTORY` accepted under `requirePqc = true`. -/
+example :
+    verifyEquivocationProof witnessStreamCA true
+      { streamId := "s1"
+      , violation := .inconsistentHistory
+      , checkpointA := wCpV2Step0
+      , checkpointB := wCpV2Eos
+      , actualPrefixRoot := "root_h0_rewritten"
+      , consistencyProof := ["h1"]
+      } = true := by
+  decide
+
+/-- Negative witness for O(log N) `EQUIVOCATION_INCONSISTENT_HISTORY`: consistent prefix (`actualPrefixRoot = first.treeRoot`) rejected. -/
+example :
+    verifyEquivocationProof witnessStreamCA true
+      { streamId := "s1"
+      , violation := .inconsistentHistory
+      , checkpointA := wCpV2Step0
+      , checkpointB := wCpV2Eos
+      , actualPrefixRoot := "root_h0"
+      , consistencyProof := ["h1"]
+      } = false := by
   decide
 
 /-- Negative witness 1 (M2): v2 -> v1 mid-stream downgrade is rejected. -/

@@ -884,8 +884,8 @@ def test_polish_stream_expected_pubkey_type_validation_and_exit_code(tmp_path):
 def test_polish_pqc_hybrid_quorum_cardinality_parity_e2e():
     _require_pqc_or_skip()
     from veritas_lite.crypto_core import sign_schnorr
+    from veritas_lite.pqc_core import canonical_settlement_message_v2
     from veritas_lite.veritas_ai_bundle import build_epistemic_mass_section, compute_bundle_digest
-    from veritas_lite.veritas_engine import canonical_settlement_message
 
     author_sk = bytes.fromhex("72" * 32)
     author_pqc_sk = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
@@ -916,7 +916,7 @@ def test_polish_pqc_hybrid_quorum_cardinality_parity_e2e():
         window_blocks=144,
     )
     v3_pk = xonly_pubkey_from_privkey(v3_sk).hex()
-    msg_v1 = canonical_settlement_message(
+    msg_v2 = canonical_settlement_message_v2(
         VerifiabilityState.SETTLED_BY_CONSENSUS.value,
         bd,
         "voice_power_kuhnian_window",
@@ -926,7 +926,7 @@ def test_polish_pqc_hybrid_quorum_cardinality_parity_e2e():
     )
     ev_3bip_2pqc = copy.deepcopy(ev_2v2)
     ev_3bip_2pqc["quorum_pubkeys"].append(v3_pk)
-    ev_3bip_2pqc["quorum_sigs"][v3_pk] = sign_schnorr(v3_sk, msg_v1).hex()
+    ev_3bip_2pqc["quorum_sigs"][v3_pk] = sign_schnorr(v3_sk, msg_v2).hex()
 
     b_cons = copy.deepcopy(base)
     b_cons["epistemic_mass"] = build_epistemic_mass_section(
@@ -960,7 +960,7 @@ def test_polish_pqc_hybrid_quorum_cardinality_parity_e2e():
         signer_privkeys=[v1_sk],
         pqc_signer_privkeys=[v1_pqc_sk],
     )
-    msg_oracle_v1 = canonical_settlement_message(
+    msg_oracle_v2 = canonical_settlement_message_v2(
         VerifiabilityState.SETTLED_BY_ORACLE.value,
         bd,
         "level0_bonded_oracle",
@@ -970,7 +970,7 @@ def test_polish_pqc_hybrid_quorum_cardinality_parity_e2e():
     ev_oracle_mismatch = copy.deepcopy(ev_1v1)
     v2_pk = xonly_pubkey_from_privkey(v2_sk).hex()
     ev_oracle_mismatch["verifier_pubkeys"].append(v2_pk)
-    ev_oracle_mismatch["verifier_sigs"][v2_pk] = sign_schnorr(v2_sk, msg_oracle_v1).hex()
+    ev_oracle_mismatch["verifier_sigs"][v2_pk] = sign_schnorr(v2_sk, msg_oracle_v2).hex()
 
     b_oracle = copy.deepcopy(base)
     b_oracle["epistemic_mass"]["m_verifiability"] = {
@@ -1261,6 +1261,374 @@ def test_audit_cli_pqc_keygen_and_bundle_v2_e2e(tmp_path, monkeypatch, capsys):
         == 1
     )
     assert PQC_BACKEND_UNAVAILABLE in capsys.readouterr().err
+
+
+# ── Pre-v1.2.0 5-Finding Hardening Regressions ───────────────────────────────
+
+def _make_mesh_roster(*, threshold: int = 2, version: int = 1, revoked: tuple = ()) -> tuple:
+    from veritas_lite.extensions.robot_mesh import build_and_sign_roster
+
+    op_priv = bytes.fromhex("31" * 32)
+    ra_priv = bytes.fromhex("32" * 32)
+    rb_priv = bytes.fromhex("33" * 32)
+    rc_priv = bytes.fromhex("34" * 32)
+    rd_priv = bytes.fromhex("3b" * 32)
+    roster = build_and_sign_roster(
+        fleet_id="audit-mesh-1",
+        operator_signer=op_priv,
+        members=[
+            {"robot_id": "robot-a", "pubkey": xonly_pubkey_from_privkey(ra_priv).hex(), "role": "worker"},
+            {"robot_id": "robot-b", "pubkey": xonly_pubkey_from_privkey(rb_priv).hex(), "role": "worker"},
+            {"robot_id": "robot-c", "pubkey": xonly_pubkey_from_privkey(rc_priv).hex(), "role": "inspector"},
+            {"robot_id": "robot-d", "pubkey": xonly_pubkey_from_privkey(rd_priv).hex(), "role": "inspector"},
+        ],
+        quorum_threshold=threshold,
+        version=version,
+        revoked_pubkeys=revoked,
+    )
+    return roster, op_priv, ra_priv, rb_priv, rc_priv
+
+
+def test_finding1_persisted_state_survives_peer_revocation_without_dos(tmp_path):
+    from veritas_lite.agent_gate import PreExecutionGateError
+    from veritas_lite.extensions.robot_mesh import (
+        RobotNodeSupervisor,
+        create_quarantine_vote,
+        create_tip_gossip,
+    )
+    from veritas_lite.veritas_iteration_loop import sha256_hex
+
+    roster_v1, op_priv, ra_priv, rb_priv, rc_priv = _make_mesh_roster(threshold=2, version=1)
+    op_pub = xonly_pubkey_from_privkey(op_priv).hex()
+    ra_pub = xonly_pubkey_from_privkey(ra_priv).hex()
+    rc_pub = xonly_pubkey_from_privkey(rc_priv).hex()
+    work_b = tmp_path / "node_b"
+
+    node_b = RobotNodeSupervisor(
+        robot_id="robot-b",
+        work_dir=str(work_b),
+        privkey=rb_priv,
+        fleet_roster=roster_v1,
+        operator_pubkey=op_pub,
+    )
+    tip_a = create_tip_gossip(ra_priv, robot_id="robot-a", step_index=0, rolling_hash=sha256_hex("tip-a-0"))
+    receipt_b, _, _ = node_b.witness_peer_tip(tip_a)
+    assert receipt_b is not None
+
+    vote_c_on_a = create_quarantine_vote(
+        rc_priv,
+        voter_id="robot-c",
+        target_pubkey=ra_pub,
+        reason="EQUIVOCATION",
+        evidence_sha256=sha256_hex("ev-1"),
+    )
+    dec1 = node_b.ingest_quarantine_votes([vote_c_on_a], target_pubkey=ra_pub)
+    assert dec1.quarantined is False
+
+    # Revoke both robot-a (observed tip) and robot-c (persisted vote) and restart honest robot-b
+    roster_v2, _, _, _, _ = _make_mesh_roster(threshold=2, version=2, revoked=(ra_pub, rc_pub))
+    restarted_b = RobotNodeSupervisor(
+        robot_id="robot-b",
+        work_dir=str(work_b),
+        privkey=rb_priv,
+        fleet_roster=roster_v2,
+        operator_pubkey=op_pub,
+    )
+    # Revoked vote_c_on_a must NOT count toward active quorum after restart even if B votes too!
+    vote_b_on_a = create_quarantine_vote(
+        rb_priv,
+        voter_id="robot-b",
+        target_pubkey=ra_pub,
+        reason="EQUIVOCATION",
+        evidence_sha256=sha256_hex("ev-1"),
+    )
+    dec2 = restarted_b.ingest_quarantine_votes([vote_b_on_a], target_pubkey=ra_pub)
+    assert dec2.quarantined is False and rc_pub not in dec2.approving_pubkeys
+
+    # New gossip from revoked robot-a is still rejected live
+    with pytest.raises(ValueError, match="unauthorized or revoked"):
+        restarted_b.witness_peer_tip(
+            create_tip_gossip(ra_priv, robot_id="robot-a", step_index=1, rolling_hash=sha256_hex("tip-a-1"))
+        )
+
+    # Forged signature inside persisted observed_tips.jsonl STILL fails closed on startup
+    import json
+    from pathlib import Path
+
+    tips_file = Path(restarted_b.observed_tips_path)
+    forged_line = json.loads(tips_file.read_text(encoding="utf-8").splitlines()[0])
+    s = forged_line["sig"]
+    forged_line["sig"] = s[:-1] + ("0" if s[-1] != "0" else "1")
+    tips_file.write_text(json.dumps(forged_line) + "\n", encoding="utf-8")
+    with pytest.raises(PreExecutionGateError, match="Invalid persisted TipGossip"):
+        RobotNodeSupervisor(
+            robot_id="robot-b",
+            work_dir=str(work_b),
+            privkey=rb_priv,
+            fleet_roster=roster_v2,
+            operator_pubkey=op_pub,
+        )
+
+
+def test_finding2_ologn_inconsistent_history_proof_and_anti_framing():
+    from veritas_lite.stream import (
+        ERR_EQUIVOCATION_INCONSISTENT_HISTORY,
+        MAX_CONSISTENCY_PROOF_LEN,
+        VeritasStream,
+        detect_equivocation,
+        verify_equivocation_proof,
+    )
+
+    sk = bytes.fromhex("35" * 32)
+    s_honest = VeritasStream("ologn-stream", privkey=sk, checkpoint_interval=500)
+    for i in range(64):
+        s_honest.append(f"chunk-{i}".encode("utf-8"))
+    cp_early = s_honest.checkpoint(is_eos=False)  # tree_size=64
+
+    s_fork = VeritasStream("ologn-stream", privkey=sk, checkpoint_interval=500)
+    for i in range(150):
+        payload = b"FORKED-0" if i == 0 else f"chunk-{i}".encode("utf-8")
+        s_fork.append(payload)
+    cp_late = s_fork.close()  # tree_size=150
+
+    proof = detect_equivocation(cp_early, cp_late, stream_b=s_fork.to_dict())
+    assert proof is not None and proof["violation"] == ERR_EQUIVOCATION_INCONSISTENT_HISTORY
+    assert "second_leaf_hashes" not in proof
+    assert len(proof["consistency_proof"]) <= 16
+    assert verify_equivocation_proof(proof) == (True, [])
+
+    # Forged actual_prefix_root -> REJECTED
+    bad_pref = copy.deepcopy(proof)
+    bad_pref["actual_prefix_root"] = ("a" if bad_pref["actual_prefix_root"][0] != "a" else "b") + bad_pref["actual_prefix_root"][1:]
+    assert verify_equivocation_proof(bad_pref)[0] is False
+
+    # Forged consistency_proof -> REJECTED
+    bad_cp = copy.deepcopy(proof)
+    h0 = bad_cp["consistency_proof"][0]
+    bad_cp["consistency_proof"][0] = ("c" if h0[0] != "c" else "d") + h0[1:]
+    assert verify_equivocation_proof(bad_cp)[0] is False
+
+    # Oversized consistency_proof DoS guard -> REJECTED
+    huge_cp = copy.deepcopy(proof)
+    huge_cp["consistency_proof"] = ["aa" * 32] * (MAX_CONSISTENCY_PROOF_LEN + 1)
+    assert verify_equivocation_proof(huge_cp)[0] is False
+
+    # Consistent prefix (actual_prefix_root == first.tree_root) -> REJECTED
+    same_pref = copy.deepcopy(proof)
+    same_pref["actual_prefix_root"] = cp_early["tree_root"]
+    assert verify_equivocation_proof(same_pref)[0] is False
+
+
+def test_finding3_v2_attestations_bind_bip340_against_pqc_stripping():
+    _require_pqc_or_skip()
+    from veritas_lite.pqc_core import sign_challenge_evidence_v2
+    from veritas_lite.veritas_ai_bundle import compute_bundle_digest
+
+    author_sk = bytes.fromhex("36" * 32)
+    other1_sk = bytes.fromhex("37" * 32)
+    other2_sk = bytes.fromhex("38" * 32)
+    author_pqc = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+    other1_pqc = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+    other2_pqc = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+
+    base = build_ai_bundle(
+        content_bytes=b"v2-attestation-strip-test\n",
+        created_at="2026-12-07T11:30:00Z",
+        ai_claim="anti-strip parity",
+        sign_privkey=author_sk,
+        sign_pqc_privkey=author_pqc,
+    )
+    base["content_utf8"] = "v2-attestation-strip-test\n"
+    bd = compute_bundle_digest(base)
+
+    ev_oracle = sign_settlement_evidence_v2(
+        "SETTLED_BY_ORACLE",
+        bundle_digest=bd,
+        mechanism="level0_bonded_oracle",
+        evidence_ref="aa" * 32,
+        resolution_hash="bb" * 32,
+        signer_privkeys=[other1_sk],
+        pqc_signer_privkeys=[other1_pqc],
+    )
+    ev_cons = sign_settlement_evidence_v2(
+        "SETTLED_BY_CONSENSUS",
+        bundle_digest=bd,
+        mechanism="voice_power_kuhnian_window",
+        evidence_ref="cc" * 32,
+        signer_privkeys=[other1_sk, other2_sk],
+        pqc_signer_privkeys=[other1_pqc, other2_pqc],
+        window_blocks=144,
+    )
+    ev_chal = sign_challenge_evidence_v2(
+        other1_sk,
+        other1_pqc,
+        bundle_digest=bd,
+        challenge_txid="dd" * 32,
+    )
+
+    for state, ev in (
+        ("SETTLED_BY_ORACLE", ev_oracle),
+        ("SETTLED_BY_CONSENSUS", ev_cons),
+        ("CHALLENGED", ev_chal),
+    ):
+        stripped = {
+            k: v
+            for k, v in ev.items()
+            if k
+            not in {
+                "attestation_scheme",
+                "pqc_alg",
+                "verifier_pqc_pubkeys",
+                "verifier_pqc_sigs",
+                "quorum_pqc_pubkeys",
+                "quorum_pqc_sigs",
+                "challenger_pqc_pubkey",
+                "challenger_pqc_sig",
+                "claimant_pqc_pubkey",
+            }
+        }
+        b = copy.deepcopy(base)
+        b["epistemic_mass"]["m_verifiability"] = {
+            "state": state,
+            "notice": "stripped v2 -> v1 downgrade attempt",
+            **stripped,
+        }
+        # Must fail even when require_pqc=False because BIP-340 was bound to msg_v2!
+        errs, _ = verify_bundle_dict(b, require_pqc=False)
+        assert errs and any("INVALID" in e for e in errs), (state, errs)
+        ok_chk, reason_chk = check_document(b, require_pqc=False)
+        assert ok_chk is False and reason_chk == "SIGNATURE", (state, ok_chk, reason_chk)
+
+
+def test_finding4_witness_peer_tip_immediate_quorum_isolation(tmp_path):
+    from veritas_lite.extensions.robot_mesh import RobotNodeSupervisor, create_quarantine_vote, create_tip_gossip
+    from veritas_lite.veritas_iteration_loop import sha256_hex
+
+    # (a) threshold=1 isolates immediately inside witness_peer_tip
+    roster1, op_priv, ra_priv, rb_priv, _ = _make_mesh_roster(threshold=1, version=1)
+    op_pub = xonly_pubkey_from_privkey(op_priv).hex()
+    ra_pub = xonly_pubkey_from_privkey(ra_priv).hex()
+    node_b1 = RobotNodeSupervisor(
+        robot_id="robot-b",
+        work_dir=str(tmp_path / "imm_1"),
+        privkey=rb_priv,
+        fleet_roster=roster1,
+        operator_pubkey=op_pub,
+    )
+    t1 = create_tip_gossip(ra_priv, robot_id="robot-a", step_index=1, rolling_hash=sha256_hex("b1"))
+    t2 = create_tip_gossip(ra_priv, robot_id="robot-a", step_index=1, rolling_hash=sha256_hex("b2"))
+    assert node_b1.witness_peer_tip(t1)[0] is not None
+    _, proof1, vote1 = node_b1.witness_peer_tip(t2)
+    assert proof1 is not None and vote1 is not None
+    assert ra_pub in node_b1.isolated_peers
+    with pytest.raises(ValueError, match="quarantined/isolated"):
+        node_b1.witness_peer_tip(
+            create_tip_gossip(ra_priv, robot_id="robot-a", step_index=2, rolling_hash=sha256_hex("b3"))
+        )
+
+    # (b) threshold=2: if peer C already voted on A, B's own detection triggers isolation immediately
+    roster2, _, _, _, rc_priv = _make_mesh_roster(threshold=2, version=1)
+    node_b2 = RobotNodeSupervisor(
+        robot_id="robot-b",
+        work_dir=str(tmp_path / "imm_2"),
+        privkey=rb_priv,
+        fleet_roster=roster2,
+        operator_pubkey=op_pub,
+    )
+    assert node_b2.witness_peer_tip(t1)[0] is not None
+    t2_proof_hash = sha256_hex("equivocation-trigger")
+    vote_c = create_quarantine_vote(
+        rc_priv,
+        voter_id="robot-c",
+        target_pubkey=ra_pub,
+        reason="EQUIVOCATION",
+        evidence_sha256=t2_proof_hash,
+    )
+    assert node_b2.ingest_quarantine_votes([vote_c], target_pubkey=ra_pub).quarantined is False
+    assert ra_pub not in node_b2.isolated_peers
+    _, proof2, vote2 = node_b2.witness_peer_tip(t2)
+    assert proof2 is not None and vote2 is not None
+    assert ra_pub in node_b2.isolated_peers
+
+
+def test_finding5_low_api_consistency_polish(tmp_path):
+    _require_pqc_or_skip()
+    from veritas_lite.agent_gate import VeritasToolGate
+    from veritas_lite.veritas_ai_bundle import (
+        BUNDLE_SIG_SCHEME_V2,
+        build_epistemic_mass_section,
+        compute_bundle_digest,
+    )
+
+    author_sk = bytes.fromhex("39" * 32)
+    other_sk = bytes.fromhex("3a" * 32)
+    author_pqc_sk = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+    author_pqc_pk = author_pqc_sk[32:].hex()
+
+    # 5a: standalone build_epistemic_mass_section(..., claimant_pqc_pubkeys=[...]) demotes PQC self-cert
+    tmp_b = build_ai_bundle(
+        content_bytes=b"finding5a\n",
+        ai_claim="standalone claimant_pqc_pubkeys check",
+        sign_privkey=author_sk,
+        sign_pqc_privkey=author_pqc_sk,
+    )
+    bd = compute_bundle_digest(tmp_b)
+    ev_self_pqc = sign_settlement_evidence_v2(
+        "SETTLED_BY_ORACLE",
+        bundle_digest=bd,
+        mechanism="level0_bonded_oracle",
+        evidence_ref="ee" * 32,
+        resolution_hash="ff" * 32,
+        signer_privkeys=[other_sk],
+        pqc_signer_privkeys=[author_pqc_sk],
+    )
+    em = build_epistemic_mass_section(
+        seal=tmp_b["seal"],
+        l1=tmp_b["l1"],
+        verifiability_state="SETTLED_BY_ORACLE",
+        verifiability_evidence=ev_self_pqc,
+        claimant_pubkey=xonly_pubkey_from_privkey(author_sk).hex(),
+        bundle_digest=bd,
+        content_sha256=tmp_b["content_sha256"],
+        claimant_pqc_pubkeys=[author_pqc_pk],
+    )
+    assert em["m_verifiability"]["state"] == "UNVERIFIED"
+
+    # 5b: VeritasToolGate.export_bundle(..., sign_pqc_privkey=...) produces verifiable v2 bundle
+    chain_path = tmp_path / "gate_chain.jsonl"
+    out_bundle = tmp_path / "gate_v2_bundle.json"
+    gate = VeritasToolGate(str(chain_path), privkey=author_sk)
+    gate.call_tool(
+        "echo_tool",
+        lambda x: {"ok": x},
+        "hi",
+        hypothesis="Tool call succeeds deterministically",
+        falsifier="Output ok != hi",
+    )
+    exported = gate.export_bundle(str(out_bundle), sign_pqc_privkey=author_pqc_sk)
+    assert exported["signatures"]["scheme"] == BUNDLE_SIG_SCHEME_V2
+    errs, _ = verify_bundle_dict(
+        exported,
+        content_path=str(chain_path),
+        require_signature=True,
+        require_envelope_signature=True,
+        require_canonical_mass=True,
+        require_pqc=True,
+    )
+    assert errs == []
+    exported_chk = dict(exported)
+    exported_chk["content_utf8"] = chain_path.read_text(encoding="utf-8")
+    assert check_document(exported_chk, require_pqc=True) == (True, None)
+
+    # 5c: bad identity.pqc_alg / pqc_pubkey in veritas_check._mass maps to SIGNATURE (parity with _signature)
+    bad_alg = copy.deepcopy(exported_chk)
+    bad_alg["identity"]["pqc_alg"] = "ML-DSA-44"
+    assert check_document(bad_alg, require_pqc=False) == (False, "SIGNATURE")
+
+    bad_pk = copy.deepcopy(exported_chk)
+    bad_pk["identity"]["pqc_pubkey"] = "Z" * 64
+    assert check_document(bad_pk, require_pqc=False) == (False, "SIGNATURE")
+
 
 
 
