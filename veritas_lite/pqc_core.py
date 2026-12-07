@@ -382,10 +382,16 @@ def sign_challenge_evidence_v2(
         raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
 
     sk_pqc = _check_raw_sk(challenger_pqc_privkey)
-    pqc_pub_hex = str(challenger_pqc_pubkey or sk_pqc[32:].hex())
-    _, pk_err = validate_pqc_pubkey_hex(pqc_pub_hex)
-    if pk_err:
-        raise ValueError(f"Invalid challenger_pqc_pubkey: {pk_err}")
+    derived_pub_hex = sk_pqc[32:].hex()
+    if challenger_pqc_pubkey is not None:
+        _, pk_err = validate_pqc_pubkey_hex(challenger_pqc_pubkey)
+        if pk_err:
+            raise ValueError(f"Invalid challenger_pqc_pubkey: {pk_err}")
+        if challenger_pqc_pubkey != derived_pub_hex:
+            raise ValueError("challenger_pqc_pubkey does not match challenger_pqc_privkey")
+        pqc_pub_hex = challenger_pqc_pubkey
+    else:
+        pqc_pub_hex = derived_pub_hex
 
     pub_hex = xonly_pubkey_from_privkey(challenger_privkey).hex()
     msg_v1 = (
@@ -452,6 +458,8 @@ def sign_settlement_evidence_v2(
         raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
     if not signer_privkeys or len(signer_privkeys) != len(pqc_signer_privkeys):
         raise ValueError("signer_privkeys and pqc_signer_privkeys must be non-empty and have equal length")
+    if pqc_signer_pubkeys is not None and len(pqc_signer_pubkeys) != len(pqc_signer_privkeys):
+        raise ValueError("pqc_signer_pubkeys must have the same length as pqc_signer_privkeys")
 
     eff_window: Optional[int] = None
     if st == VerifiabilityState.SETTLED_BY_CONSENSUS.value:
@@ -477,14 +485,17 @@ def sign_settlement_evidence_v2(
     pqc_sigs: Dict[str, str] = {}
     for idx, sk_pqc_raw in enumerate(pqc_signer_privkeys):
         sk_pqc = _check_raw_sk(sk_pqc_raw)
+        # FIPS 205 SK layout: SK.seed || SK.prf || PK.seed || PK.root (last 32 B = PK)
+        derived_pqc_pub = sk_pqc[32:].hex()
         if pqc_signer_pubkeys is not None:
-            pqc_pub = str(pqc_signer_pubkeys[idx])
+            pqc_pub = pqc_signer_pubkeys[idx]
+            _, pk_err = validate_pqc_pubkey_hex(pqc_pub)
+            if pk_err:
+                raise ValueError(f"Invalid PQC signer pubkey at index {idx}: {pk_err}")
+            if pqc_pub != derived_pqc_pub:
+                raise ValueError(f"pqc_signer_pubkeys[{idx}] does not match pqc_signer_privkeys[{idx}]")
         else:
-            # FIPS 205 SK layout: SK.seed || SK.prf || PK.seed || PK.root (last 32 B = PK)
-            pqc_pub = sk_pqc[32:].hex()
-        _, pk_err = validate_pqc_pubkey_hex(pqc_pub)
-        if pk_err:
-            raise ValueError(f"Invalid PQC signer pubkey at index {idx}: {pk_err}")
+            pqc_pub = derived_pqc_pub
         pqc_pubkeys.append(pqc_pub)
         pqc_sigs[pqc_pub] = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
 

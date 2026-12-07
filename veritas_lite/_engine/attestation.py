@@ -194,10 +194,31 @@ def _verify_independent_sigs(
         )
         return errs
 
-    norm_sigs = {
-        str(k).strip().lower(): (str(v).strip().lower() if v is not None else "")
-        for k, v in raw_sigs.items()
-    }
+    independent_pk_set = set(independent_pks)
+    norm_sigs: Dict[str, str] = {}
+    for raw_k, raw_v in raw_sigs.items():
+        if not isinstance(raw_k, str):
+            errs.append(
+                f"epistemic_mass.m_verifiability: '{field_name}' contains non-string pubkey key {raw_k!r}"
+            )
+            continue
+        nk = raw_k.strip().lower()
+        if nk in norm_sigs:
+            errs.append(
+                f"epistemic_mass.m_verifiability: duplicate or case-colliding pubkey key '{nk[:12]}...' in '{field_name}'"
+            )
+            continue
+        if nk not in independent_pk_set:
+            errs.append(
+                f"epistemic_mass.m_verifiability: unexpected or claimant pubkey '{nk[:12]}...' in '{field_name}'"
+            )
+            continue
+        if not isinstance(raw_v, str):
+            errs.append(
+                f"epistemic_mass.m_verifiability: non-string signature for '{nk[:12]}...' in '{field_name}'"
+            )
+            continue
+        norm_sigs[nk] = raw_v.strip().lower()
     verified_count = 0
     for pk in independent_pks:
         sig_hex = norm_sigs.get(pk)

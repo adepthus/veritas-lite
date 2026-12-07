@@ -121,8 +121,9 @@ def validate_dual_rail_final_l1(l1: Any) -> Tuple[List[str], List[str]]:
     if str(btc.get("sighash") or "").strip().lower() != "0x00":
         errs.append("l1.btc_notary.sighash != '0x00'")
     errs.extend(validate_op_return_hex(str(btc.get("op_return_hex") or "")))
-    if int(btc.get("fee_sats") or 0) <= 0:
-        errs.append("l1.btc_notary.fee_sats must be > 0")
+    btc_fee = btc.get("fee_sats")
+    if type(btc_fee) is not int or btc_fee <= 0:
+        errs.append("l1.btc_notary.fee_sats must be an integer > 0")
 
     if str(xtb.get("sighash") or "").strip().lower() != "0x21":
         errs.append("l1.xtb_protect.sighash != '0x21'")
@@ -131,8 +132,9 @@ def validate_dual_rail_final_l1(l1: Any) -> Tuple[List[str], List[str]]:
         errs.append("l1.xtb_protect.datacarrier != 0")
     if xtb.get("op_return_hex") or xtb.get("op_return"):
         errs.append("l1.xtb_protect must not carry op_return (datacarrier=0)")
-    if int(xtb.get("fee_sats") or 0) <= 0:
-        errs.append("l1.xtb_protect.fee_sats must be > 0")
+    xtb_fee = xtb.get("fee_sats")
+    if type(xtb_fee) is not int or xtb_fee <= 0:
+        errs.append("l1.xtb_protect.fee_sats must be an integer > 0")
 
     if not errs:
         notes.append(f"optional dual-rail OK (BTC {btc_txid[:12]}... + XTB {xtb_txid[:12]}...)")

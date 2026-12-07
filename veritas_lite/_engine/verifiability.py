@@ -12,8 +12,10 @@ from .attestation import (
 from .constants import (
     ALLOWED_CONSENSUS_MECHANISMS,
     ALLOWED_ORACLE_MECHANISMS,
+    CHALLENGE_ATTESTATION_SCHEME,
     MIN_CONSENSUS_WINDOW_BLOCKS,
     MIN_QUORUM_INDEPENDENT_SIGNERS,
+    SETTLEMENT_ATTESTATION_SCHEME,
     UNVERIFIED_CONTENT_NOTICE,
     VALID_VERIFIABILITY_STATES,
     VerifiabilityState,
@@ -94,9 +96,28 @@ def validate_verifiability_evidence(
                     bundle_claimant_pks.add(str(raw_cpk).strip().lower())
 
     claimant_pks: Set[str] = set(bundle_claimant_pks)
-    ev_claimant_pk = ev.get("claimant_pubkey")
-    if _is_hex64(ev_claimant_pk):
-        claimant_pks.add(str(ev_claimant_pk).strip().lower())
+    if "claimant_pubkey" in ev and ev.get("claimant_pubkey") is not None:
+        ev_claimant_pk = ev.get("claimant_pubkey")
+        if not _is_hex64(ev_claimant_pk):
+            errs.append("epistemic_mass.m_verifiability: invalid claimant_pubkey (expected 64-hex x-only pubkey)")
+        else:
+            claimant_pks.add(str(ev_claimant_pk).strip().lower())
+
+    if "attestation_scheme" in ev and ev.get("attestation_scheme") is not None:
+        raw_scheme = ev.get("attestation_scheme")
+        if not isinstance(raw_scheme, str) or not raw_scheme.strip():
+            errs.append("epistemic_mass.m_verifiability: attestation_scheme must be a non-empty string when present")
+        else:
+            scheme_val = raw_scheme.strip()
+            allowed_schemes = (
+                {CHALLENGE_ATTESTATION_SCHEME, "veritas/challenge/v2"}
+                if state == VerifiabilityState.CHALLENGED.value
+                else {SETTLEMENT_ATTESTATION_SCHEME, "veritas/settle/v2"}
+            )
+            if scheme_val not in allowed_schemes:
+                errs.append(
+                    f"epistemic_mass.m_verifiability: unknown attestation_scheme={scheme_val!r} for {state}"
+                )
 
     has_bundle_digest = bundle_digest is not None and bool(str(bundle_digest).strip())
     if has_bundle_digest:

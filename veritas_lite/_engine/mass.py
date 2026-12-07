@@ -180,22 +180,25 @@ def verify_irreversibility_score(irrev: Dict[str, Any], *, tolerance: float = 1e
             f"epistemic_mass.m_irreversibility.dual_rail_final must be a boolean (got {type(raw_dual).__name__})"
         ]
 
-    try:
-        raw_c_btc = irrev.get("confirmations_btc", 0)
-        raw_c_xtb = irrev.get("confirmations_xtb", 0)
-        raw_fee = irrev.get("fee_sats", 0)
-        raw_bond = irrev.get("fidelity_bond_sats", 0)
-        if any(isinstance(v, bool) for v in (raw_c_btc, raw_c_xtb, raw_fee, raw_bond)):
-            return ["epistemic_mass.m_irreversibility: boolean values forbidden for numeric components"]
-        c_btc = int(raw_c_btc or 0)
-        c_xtb = int(raw_c_xtb or 0)
-        fee_s = int(raw_fee or 0)
-        bond_s = int(raw_bond or 0)
-    except (TypeError, ValueError) as exc:
-        return [f"epistemic_mass.m_irreversibility: invalid numeric component ({exc})"]
-
-    if c_btc < 0 or c_xtb < 0 or fee_s < 0 or bond_s < 0:
-        return ["epistemic_mass.m_irreversibility: negative confirmation/fee/bond values forbidden"]
+    raw_c_btc = irrev.get("confirmations_btc")
+    if type(raw_c_btc) is not int or raw_c_btc < 0:
+        return ["epistemic_mass.m_irreversibility: confirmations_btc must be a non-negative integer"]
+    if "confirmations_xtb" in irrev:
+        raw_c_xtb = irrev.get("confirmations_xtb")
+        if type(raw_c_xtb) is not int or raw_c_xtb < 0:
+            return ["epistemic_mass.m_irreversibility: confirmations_xtb must be a non-negative integer"]
+        c_xtb = raw_c_xtb
+    else:
+        c_xtb = 0
+    raw_fee = irrev.get("fee_sats")
+    if type(raw_fee) is not int or raw_fee < 0:
+        return ["epistemic_mass.m_irreversibility: fee_sats must be a non-negative integer"]
+    raw_bond = irrev.get("fidelity_bond_sats")
+    if type(raw_bond) is not int or raw_bond < 0:
+        return ["epistemic_mass.m_irreversibility: fidelity_bond_sats must be a non-negative integer"]
+    c_btc = raw_c_btc
+    fee_s = raw_fee
+    bond_s = raw_bond
 
     expected_score, _ = compute_irreversibility_mass(
         confirmations_btc=c_btc,

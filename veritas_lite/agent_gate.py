@@ -118,7 +118,7 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
     _seen.add(obj_id)
     try:
         if isinstance(obj, dict):
-            if all(type(k) is str for k in obj.keys()):
+            if all(type(k) is str for k in obj.keys()) and "__type__" not in obj:
                 return {k: _normalize_for_json(obj[k], _seen) for k in sorted(obj.keys())}
             pairs = [
                 [_normalize_for_json(k, _seen), _normalize_for_json(v, _seen)]

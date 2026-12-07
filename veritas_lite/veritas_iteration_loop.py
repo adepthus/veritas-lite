@@ -353,7 +353,7 @@ def verify_chain(
     exp_pk = expected_pubkey.strip().lower() if expected_pubkey else None
 
     for index, step in enumerate(steps):
-        if not isinstance(step, IterationStep) or step.index != index:
+        if not isinstance(step, IterationStep) or type(step.index) is not int or step.index != index:
             return False
         seal_state = _preimage_verifiability(step)
         if seal_state is None:

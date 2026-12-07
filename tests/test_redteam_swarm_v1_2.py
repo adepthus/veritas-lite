@@ -479,4 +479,373 @@ def test_iter4_h3_veritas_check_rejects_v1_and_empty_scheme_pqc_smuggling():
     assert check_document(legacy) == (False, "SIGNATURE")
 
 
+# ── Iteration 4B: Attestation Hardening, Type Strictness & Extensions (M1, M3, M4, LOW) ──
+
+def _make_settled_oracle_bundle(
+    claimant_priv: bytes,
+    verifier_priv: bytes,
+    *,
+    raw_bytes: bytes = b"iter4b settled payload\n",
+):
+    from veritas_lite.veritas_ai_bundle import build_epistemic_mass_section, compute_bundle_digest
+
+    claimant_pub = xonly_pubkey_from_privkey(claimant_priv).hex()
+    ident = {"pubkey_xonly": claimant_pub, "key_type": "bip340-untweaked-xonly"}
+    bundle = build_ai_bundle(
+        content_bytes=raw_bytes,
+        ai_claim="iter4b settled claim",
+        identity=ident,
+        confirmations_btc=10,
+        fidelity_bond_sats=10_000,
+        sign_privkey=claimant_priv,
+    )
+    digest = compute_bundle_digest(bundle)
+    ev = sign_settlement_evidence(
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        bundle_digest=digest,
+        mechanism="level0_bonded_oracle",
+        evidence_ref="aa" * 32,
+        resolution_hash="bb" * 32,
+        signer_privkeys=[verifier_priv],
+    )
+    bundle["epistemic_mass"] = build_epistemic_mass_section(
+        seal=bundle["seal"],
+        l1=bundle["l1"],
+        confirmations_btc=10,
+        fidelity_bond_sats=10_000,
+        verifiability_state=VerifiabilityState.SETTLED_BY_ORACLE.value,
+        verifiability_evidence=ev,
+        claimant_pubkey=claimant_pub,
+        bundle_digest=digest,
+        content_sha256=bundle["content_sha256"],
+    )
+    bundle["content_utf8"] = raw_bytes.decode("utf-8")
+    assert bundle["epistemic_mass"]["m_verifiability"]["state"] == VerifiabilityState.SETTLED_BY_ORACLE.value
+    return bundle
+
+
+def test_iter4_m1_bip340_sig_map_rejects_extra_claimant_and_case_collision_e2e():
+    claimant_sk = bytes.fromhex("51" * 32)
+    verifier_sk = bytes.fromhex("52" * 32)
+    outsider_sk = bytes.fromhex("53" * 32)
+    claimant_pk = xonly_pubkey_from_privkey(claimant_sk).hex()
+    verifier_pk = xonly_pubkey_from_privkey(verifier_sk).hex()
+    outsider_pk = xonly_pubkey_from_privkey(outsider_sk).hex()
+
+    base = _make_settled_oracle_bundle(claimant_sk, verifier_sk)
+    assert verify_bundle_dict(base, require_envelope_signature=True)[0] == []
+    assert check_document(base) == (True, None)
+
+    valid_sig = base["epistemic_mass"]["m_verifiability"]["verifier_sigs"][verifier_pk]
+
+    # Case 1: Extra unlisted / claimant key injected into verifier_sigs
+    for extra_pk in (outsider_pk, claimant_pk):
+        mutated = copy.deepcopy(base)
+        mutated["epistemic_mass"]["m_verifiability"]["verifier_sigs"][extra_pk] = valid_sig
+        assert verify_bundle_dict(mutated, require_envelope_signature=True)[0], (
+            f"verify_bundle_dict accepted extra key {extra_pk[:12]} in verifier_sigs"
+        )
+        assert check_document(mutated)[0] is False, (
+            f"check_document accepted extra key {extra_pk[:12]} in verifier_sigs"
+        )
+
+    # Case 2: Case-colliding duplicate keys in verifier_sigs ("abcd..." + "ABCD...")
+    colliding = copy.deepcopy(base)
+    colliding["epistemic_mass"]["m_verifiability"]["verifier_sigs"][verifier_pk.upper()] = "00" * 64
+    assert verify_bundle_dict(colliding, require_envelope_signature=True)[0], (
+        "verify_bundle_dict accepted case-colliding key in verifier_sigs"
+    )
+    assert check_document(colliding)[0] is False, (
+        "check_document accepted case-colliding key in verifier_sigs"
+    )
+
+
+def test_iter4_m3_strict_types_evidence_claimant_scheme_and_pqc_pk_binding():
+    _require_pqc_or_skip()
+    from veritas_lite.pqc_core import sign_challenge_evidence_v2
+    from veritas_lite.veritas_engine import verify_irreversibility_score
+
+    claimant_sk = bytes.fromhex("54" * 32)
+    verifier_sk = bytes.fromhex("55" * 32)
+    base = _make_settled_oracle_bundle(claimant_sk, verifier_sk)
+
+    # 1. Float / str / bool in m_irreversibility numeric fields
+    for field, bad_val in (
+        ("confirmations_btc", 10.9),
+        ("fee_sats", "1000"),
+        ("fidelity_bond_sats", True),
+        ("confirmations_xtb", 1.5),
+        ("confirmations_xtb", "2"),
+        ("confirmations_xtb", True),
+    ):
+        mutated = copy.deepcopy(base)
+        mutated["epistemic_mass"]["m_irreversibility"][field] = bad_val
+        assert verify_irreversibility_score(mutated["epistemic_mass"]["m_irreversibility"]), (
+            f"verify_irreversibility_score accepted {field}={bad_val!r}"
+        )
+        assert verify_bundle_dict(mutated, require_envelope_signature=True)[0], (
+            f"verify_bundle_dict accepted {field}={bad_val!r}"
+        )
+        assert check_document(mutated)[0] is False, (
+            f"check_document accepted {field}={bad_val!r}"
+        )
+
+    # 2. Invalid non-64-hex ev.claimant_pubkey
+    bad_cpk = copy.deepcopy(base)
+    bad_cpk["epistemic_mass"]["m_verifiability"]["claimant_pubkey"] = "NOT_HEX"
+    assert verify_bundle_dict(bad_cpk, require_envelope_signature=True)[0]
+    assert check_document(bad_cpk)[0] is False
+
+    # 3. Unknown ev.attestation_scheme on settled and challenged bundles
+    bad_scheme = copy.deepcopy(base)
+    bad_scheme["epistemic_mass"]["m_verifiability"]["attestation_scheme"] = "veritas/settle/v999"
+    assert verify_bundle_dict(bad_scheme, require_envelope_signature=True)[0]
+    assert check_document(bad_scheme)[0] is False
+
+    from veritas_lite.veritas_ai_bundle import build_epistemic_mass_section, compute_bundle_digest
+    from veritas_lite.veritas_engine import sign_challenge_evidence
+
+    draft_c = build_ai_bundle(
+        content_bytes=b"iter4b challenged\n",
+        ai_claim="challenged claim",
+        sign_privkey=claimant_sk,
+    )
+    c_digest = compute_bundle_digest(draft_c)
+    ch_ev = sign_challenge_evidence(
+        verifier_sk,
+        bundle_digest=c_digest,
+        challenge_txid="cd" * 32,
+    )
+    ch_ev["attestation_scheme"] = "veritas/challenge/v999"
+    draft_c["epistemic_mass"] = build_epistemic_mass_section(
+        seal=draft_c["seal"],
+        l1=draft_c["l1"],
+        verifiability_state=VerifiabilityState.CHALLENGED.value,
+        verifiability_evidence=ch_ev,
+        claimant_pubkey=xonly_pubkey_from_privkey(claimant_sk).hex(),
+        bundle_digest=c_digest,
+        content_sha256=draft_c["content_sha256"],
+    )
+    draft_c["epistemic_mass"]["m_verifiability"]["attestation_scheme"] = "veritas/challenge/v999"
+    draft_c["epistemic_mass"]["m_verifiability"]["state"] = VerifiabilityState.CHALLENGED.value
+    draft_c["content_utf8"] = "iter4b challenged\n"
+    assert verify_bundle_dict(draft_c, require_envelope_signature=True)[0]
+    assert check_document(draft_c)[0] is False
+
+    # 4. Caller-supplied mismatched PQC pubkey in v2 signing helpers
+    kp1 = generate_pqc_keypair()
+    kp2 = generate_pqc_keypair()
+    sk_pqc1 = bytes.fromhex(kp1["pqc_privkey_hex"])
+    pk_pqc2 = kp2["pqc_pubkey"]
+
+    with pytest.raises(ValueError):
+        sign_challenge_evidence_v2(
+            verifier_sk,
+            sk_pqc1,
+            challenger_pqc_pubkey=pk_pqc2,
+            bundle_digest="ab" * 32,
+            challenge_txid="cd" * 32,
+        )
+    with pytest.raises(ValueError):
+        sign_settlement_evidence_v2(
+            VerifiabilityState.SETTLED_BY_ORACLE.value,
+            bundle_digest="ab" * 32,
+            mechanism="level0_bonded_oracle",
+            evidence_ref="cd" * 32,
+            resolution_hash="ef" * 32,
+            signer_privkeys=[verifier_sk],
+            pqc_signer_privkeys=[sk_pqc1],
+            pqc_signer_pubkeys=[pk_pqc2],
+        )
+
+
+def test_iter4_m4_robot_supervisor_persisted_state_and_dual_rail_fail_closed(tmp_path):
+    from veritas_lite.agent_gate import PreExecutionGateError
+    from veritas_lite.extensions.dual_rail import build_dual_rail_final_l1, validate_dual_rail_final_l1
+    from veritas_lite.extensions.robot_mesh import RobotNodeSupervisor, build_and_sign_roster
+
+    op_sk = bytes.fromhex("60" * 32)
+    op_pk = xonly_pubkey_from_privkey(op_sk).hex()
+    r_a_sk = bytes.fromhex("61" * 32)
+    r_a_pk = xonly_pubkey_from_privkey(r_a_sk).hex()
+    r_b_sk = bytes.fromhex("62" * 32)
+    r_b_pk = xonly_pubkey_from_privkey(r_b_sk).hex()
+    roster = build_and_sign_roster(
+        fleet_id="iter4-fleet",
+        operator_signer=op_sk,
+        members=[
+            {"robot_id": "robot-a", "pubkey": r_a_pk, "role": "worker"},
+            {"robot_id": "robot-b", "pubkey": r_b_pk, "role": "worker"},
+        ],
+        quorum_threshold=2,
+        version=1,
+    )
+
+    # Corrupt observed_tips.jsonl must fail closed on startup
+    dir_tips = tmp_path / "corrupt_tips"
+    dir_tips.mkdir()
+    (dir_tips / "observed_tips.jsonl").write_text("{not valid json\n", encoding="utf-8")
+    with pytest.raises(PreExecutionGateError):
+        RobotNodeSupervisor(
+            robot_id="robot-a",
+            work_dir=str(dir_tips),
+            privkey=r_a_sk,
+            fleet_roster=roster,
+            operator_pubkey=op_pk,
+        )
+
+    # Forged QuarantineVote in quarantine_log.jsonl must fail closed on startup
+    dir_votes = tmp_path / "forged_vote"
+    dir_votes.mkdir()
+    forged_vote = {
+        "schema": "veritas_mesh_quarantine_vote_v1",
+        "voter_id": "robot-b",
+        "voter_pubkey": r_b_pk,
+        "target_pubkey": r_a_pk,
+        "reason": "EQUIVOCATION",
+        "evidence_sha256": "11" * 32,
+        "sig": "00" * 64,
+    }
+    import json
+
+    (dir_votes / "quarantine_log.jsonl").write_text(json.dumps(forged_vote) + "\n", encoding="utf-8")
+    with pytest.raises(PreExecutionGateError):
+        RobotNodeSupervisor(
+            robot_id="robot-a",
+            work_dir=str(dir_votes),
+            privkey=r_a_sk,
+            fleet_roster=roster,
+            operator_pubkey=op_pk,
+        )
+
+    # Forged TipGossip signature in observed_tips.jsonl must fail closed on startup
+    dir_forged_tip = tmp_path / "forged_tip"
+    dir_forged_tip.mkdir()
+    forged_tip = {
+        "schema": "veritas_mesh_tip_gossip_v1",
+        "robot_id": "robot-b",
+        "pubkey": r_b_pk,
+        "step_index": 0,
+        "rolling_hash": "22" * 32,
+        "sig": "00" * 64,
+    }
+    (dir_forged_tip / "observed_tips.jsonl").write_text(json.dumps(forged_tip) + "\n", encoding="utf-8")
+    with pytest.raises(PreExecutionGateError):
+        RobotNodeSupervisor(
+            robot_id="robot-a",
+            work_dir=str(dir_forged_tip),
+            privkey=r_a_sk,
+            fleet_roster=roster,
+            operator_pubkey=op_pk,
+        )
+
+    # Unknown schema record in quarantine_log.jsonl must fail closed on startup
+    dir_unknown = tmp_path / "unknown_rec"
+    dir_unknown.mkdir()
+    (dir_unknown / "quarantine_log.jsonl").write_text(json.dumps({"unexpected": 1}) + "\n", encoding="utf-8")
+    with pytest.raises(PreExecutionGateError):
+        RobotNodeSupervisor(
+            robot_id="robot-a",
+            work_dir=str(dir_unknown),
+            privkey=r_a_sk,
+            fleet_roster=roster,
+            operator_pubkey=op_pk,
+        )
+
+    # Valid persisted TipGossip, QuarantineVote, and summary line must rehydrate cleanly
+    from veritas_lite.extensions.robot_mesh import create_quarantine_vote, create_tip_gossip
+
+    dir_valid = tmp_path / "valid_persist"
+    dir_valid.mkdir()
+    valid_tip = create_tip_gossip(r_b_sk, robot_id="robot-b", step_index=1, rolling_hash="33" * 32)
+    valid_vote = create_quarantine_vote(
+        r_b_sk,
+        voter_id="robot-b",
+        target_pubkey=r_a_pk,
+        reason="EQUIVOCATION",
+        evidence_sha256="44" * 32,
+    )
+    summary_rec = {
+        "target_pubkey": r_a_pk,
+        "quarantined": False,
+        "approving_pubkeys": [r_b_pk],
+        "triggered_by_operator": False,
+    }
+    (dir_valid / "observed_tips.jsonl").write_text(json.dumps(valid_tip.to_dict()) + "\n", encoding="utf-8")
+    (dir_valid / "quarantine_log.jsonl").write_text(
+        json.dumps(valid_vote.to_dict()) + "\n" + json.dumps(summary_rec) + "\n",
+        encoding="utf-8",
+    )
+    rehydrated = RobotNodeSupervisor(
+        robot_id="robot-a",
+        work_dir=str(dir_valid),
+        privkey=r_a_sk,
+        fleet_roster=roster,
+        operator_pubkey=op_pk,
+    )
+    assert len(rehydrated._observed_tips) == 1
+    assert len(rehydrated._quarantine_votes) == 1
+
+    # dual_rail.validate_dual_rail_final_l1 must cleanly reject bool/float/str fee_sats in errs
+    l1 = build_dual_rail_final_l1(
+        btc_txid="12" * 32,
+        xtb_txid="34" * 32,
+        op_return_payload=b"dual-rail-iter4",
+    )
+    assert validate_dual_rail_final_l1(l1)[0] == []
+    for bad_fee in (True, 1.5, "100", "not-an-int"):
+        mut_btc = copy.deepcopy(l1)
+        mut_btc["btc_notary"]["fee_sats"] = bad_fee
+        assert validate_dual_rail_final_l1(mut_btc)[0], f"Accepted btc fee_sats={bad_fee!r}"
+
+        mut_xtb = copy.deepcopy(l1)
+        mut_xtb["xtb_protect"]["fee_sats"] = bad_fee
+        assert validate_dual_rail_final_l1(mut_xtb)[0], f"Accepted xtb fee_sats={bad_fee!r}"
+
+
+def test_iter4_low_flight_recorder_bool_index_and_agent_gate_type_escape():
+    from veritas_lite.agent_gate import _canonical_json_bytes, _normalize_for_json
+    from veritas_lite.veritas_iteration_loop import (
+        GENESIS_PARENT_HASH,
+        KDF_NOTE,
+        IterationStep,
+        canonical_seal_bytes,
+        sha256_hex,
+        verify_chain,
+    )
+    import hashlib
+
+    # bool index=False must be rejected even though False == 0 in Python
+    bad_idx = False
+    seal = canonical_seal_bytes(
+        index=bad_idx,  # type: ignore[arg-type]
+        parent_rolling_hash=GENESIS_PARENT_HASH,
+        hypothesis="H",
+        falsifier="F",
+        input_sha256=sha256_hex("i"),
+        procedure_sha256=sha256_hex("p"),
+        output_sha256=sha256_hex("o"),
+        kdf_note=KDF_NOTE,
+        verifiability="UNVERIFIED",
+    )
+    step = IterationStep(
+        index=bad_idx,  # type: ignore[arg-type]
+        parent_rolling_hash=GENESIS_PARENT_HASH,
+        hypothesis="H",
+        falsifier="F",
+        input_sha256=sha256_hex("i"),
+        procedure_sha256=sha256_hex("p"),
+        output_sha256=sha256_hex("o"),
+        kdf_note=KDF_NOTE,
+        verifiability="UNVERIFIED",
+        rolling_hash=hashlib.sha256(seal).hexdigest(),
+    )
+    assert verify_chain([step]) is False
+
+    # Plain dict with "__type__" key must not collide with bytes_b64 normalization
+    assert _normalize_for_json(b"abc") == {"__type__": "bytes_b64", "v": "YWJj"}
+    assert _canonical_json_bytes(b"abc") != _canonical_json_bytes({"__type__": "bytes_b64", "v": "YWJj"})
+
+
+
 

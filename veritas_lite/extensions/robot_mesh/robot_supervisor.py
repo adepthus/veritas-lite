@@ -192,47 +192,93 @@ class RobotNodeSupervisor:
         return True
 
     def _load_persisted_state(self) -> None:
-        """Rehydrate cryptographically verified peer tips and quarantine votes across restarts."""
+        """Rehydrate cryptographically verified peer tips and quarantine votes across restarts (fail-closed)."""
         if os.path.isfile(self.observed_tips_path):
             try:
                 with open(self.observed_tips_path, "r", encoding="utf-8") as f:
-                    for raw_line in f:
+                    for line_no, raw_line in enumerate(f, start=1):
                         line = raw_line.strip()
                         if not line:
                             continue
                         try:
                             rec = strict_json_loads(line)
                             tip = TipGossip.from_dict(rec)
-                        except (ValueError, json.JSONDecodeError):
-                            continue
-                        ok_tip, _ = verify_tip_gossip(tip, roster=self.fleet_roster)
-                        if ok_tip:
-                            key = (tip.pubkey.strip().lower(), tip.step_index)
-                            self._observed_tips.setdefault(key, tip)
-            except OSError:
-                pass
+                        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                            raise PreExecutionGateError(
+                                f"Corrupt persisted TipGossip at {self.observed_tips_path}:{line_no}: {exc}"
+                            ) from exc
+                        ok_tip, tip_err = verify_tip_gossip(tip, roster=self.fleet_roster)
+                        if not ok_tip:
+                            raise PreExecutionGateError(
+                                f"Invalid persisted TipGossip at {self.observed_tips_path}:{line_no}: {tip_err}"
+                            )
+                        key = (tip.pubkey.strip().lower(), tip.step_index)
+                        self._observed_tips.setdefault(key, tip)
+            except OSError as exc:
+                raise PreExecutionGateError(
+                    f"Cannot read persisted observed_tips_path {self.observed_tips_path}: {exc}"
+                ) from exc
 
         if os.path.isfile(self.quarantine_log_path):
             targets: Set[str] = set()
+            summary_keys = {"target_pubkey", "quarantined", "approving_pubkeys", "triggered_by_operator"}
             try:
                 with open(self.quarantine_log_path, "r", encoding="utf-8") as f:
-                    for raw_line in f:
+                    for line_no, raw_line in enumerate(f, start=1):
                         line = raw_line.strip()
                         if not line:
                             continue
                         try:
                             rec = strict_json_loads(line)
-                        except (ValueError, json.JSONDecodeError):
-                            continue
-                        if isinstance(rec, dict) and "voter_pubkey" in rec and "sig" in rec:
+                        except (ValueError, json.JSONDecodeError) as exc:
+                            raise PreExecutionGateError(
+                                f"Corrupt JSON in persisted quarantine_log at {self.quarantine_log_path}:{line_no}: {exc}"
+                            ) from exc
+                        if not isinstance(rec, dict):
+                            raise PreExecutionGateError(
+                                f"Invalid non-object record in {self.quarantine_log_path}:{line_no}"
+                            )
+                        if "voter_pubkey" in rec or "sig" in rec:
                             try:
                                 vote = QuarantineVote.from_dict(rec)
-                            except ValueError:
-                                continue
-                            if self._register_valid_vote(vote):
-                                targets.add(vote.target_pubkey.strip().lower())
-            except OSError:
-                pass
+                            except (ValueError, TypeError) as exc:
+                                raise PreExecutionGateError(
+                                    f"Malformed QuarantineVote at {self.quarantine_log_path}:{line_no}: {exc}"
+                                ) from exc
+                            ok_v, v_err = verify_quarantine_vote(vote, roster=self.fleet_roster)
+                            if not ok_v:
+                                raise PreExecutionGateError(
+                                    f"Invalid QuarantineVote signature/roster at {self.quarantine_log_path}:{line_no}: {v_err}"
+                                )
+                            key = self._vote_dedup_key(vote)
+                            if key not in self._seen_vote_keys:
+                                self._seen_vote_keys.add(key)
+                                self._quarantine_votes.append(vote)
+                            targets.add(vote.target_pubkey.strip().lower())
+                        elif set(rec.keys()) == summary_keys:
+                            try:
+                                normalize_hex64(rec["target_pubkey"], "target_pubkey")
+                                if not isinstance(rec["quarantined"], bool) or not isinstance(
+                                    rec["triggered_by_operator"], bool
+                                ):
+                                    raise ValueError("summary flags must be booleans")
+                                approvers = rec["approving_pubkeys"]
+                                if not isinstance(approvers, list):
+                                    raise ValueError("approving_pubkeys must be a list")
+                                for ap in approvers:
+                                    normalize_hex64(ap, "approving_pubkey")
+                            except ValueError as exc:
+                                raise PreExecutionGateError(
+                                    f"Malformed quarantine decision summary at {self.quarantine_log_path}:{line_no}: {exc}"
+                                ) from exc
+                        else:
+                            raise PreExecutionGateError(
+                                f"Unknown record schema in {self.quarantine_log_path}:{line_no}"
+                            )
+            except OSError as exc:
+                raise PreExecutionGateError(
+                    f"Cannot read persisted quarantine_log_path {self.quarantine_log_path}: {exc}"
+                ) from exc
 
             for t_pub in sorted(targets):
                 decision = evaluate_quarantine_decision(
