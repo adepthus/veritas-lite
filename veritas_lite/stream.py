@@ -556,8 +556,18 @@ def verify_stream(
 
     seen_eos_seq: Optional[int] = None
     last_cp_seq = -1
-    stream_pubkey: Optional[str] = expected_pubkey.strip().lower() if isinstance(expected_pubkey, str) else None
-    stream_pqc_pubkey: Optional[str] = expected_pqc_pubkey.strip() if isinstance(expected_pqc_pubkey, str) else None
+    if expected_pubkey is not None:
+        if not isinstance(expected_pubkey, str) or not _is_lower_hex64(expected_pubkey.strip().lower()):
+            return False, ["expected_pubkey must be a 64-char hex string"]
+        stream_pubkey: Optional[str] = expected_pubkey.strip().lower()
+    else:
+        stream_pubkey = None
+    if expected_pqc_pubkey is not None:
+        if not isinstance(expected_pqc_pubkey, str) or not _is_lower_hex64(expected_pqc_pubkey):
+            return False, ["expected_pqc_pubkey must be a 64-char lowercase hex string"]
+        stream_pqc_pubkey: Optional[str] = expected_pqc_pubkey
+    else:
+        stream_pqc_pubkey = None
     stream_scheme: Optional[str] = None
     for cidx, cp in enumerate(checkpoints):
         ok_cp, cp_errs = verify_checkpoint(cp, require_pqc=require_pqc)
@@ -790,7 +800,13 @@ def verify_equivocation_proof(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="veritas-stream", description="VERITAS-STREAM-V1 offline stream & equivocation auditor.")
+    p = argparse.ArgumentParser(
+        prog="veritas-stream",
+        description=(
+            "VERITAS-STREAM-V1 offline stream & equivocation auditor "
+            "(exit codes: 0=OK/none, 1=verification/IO error, 2=usage error, 3=equivocation detected)."
+        ),
+    )
     sub = p.add_subparsers(dest="subcmd")
 
     v = sub.add_parser("verify", help="Verify VERITAS-STREAM-V1 JSON file fail-closed")
@@ -799,7 +815,10 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--require-pqc", action="store_true", help="Require veritas/stream-checkpoint/v2 (hybrid SLH-DSA)")
     v.add_argument("--expected-pubkey", default=None)
 
-    de = sub.add_parser("detect-equivocation", help="Compare two checkpoints and emit EQUIVOCATION_PROOF JSON if equivocating")
+    de = sub.add_parser(
+        "detect-equivocation",
+        help="Compare two checkpoints and emit EQUIVOCATION_PROOF JSON if equivocating (exits 0=none, 3=detected, 1=error)",
+    )
     de.add_argument("checkpoint_a")
     de.add_argument("checkpoint_b")
     de.add_argument("--stream-b", default=None, help="Optional stream JSON for checkpoint_b to check prefix history consistency")
@@ -863,7 +882,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"EQUIVOCATION DETECTED ({proof['violation']}) -> {args.out}")
         else:
             print(json.dumps(proof, ensure_ascii=False, indent=2))
-        return 2
+        return 3
 
     if args.subcmd == "verify-equivocation":
         try:

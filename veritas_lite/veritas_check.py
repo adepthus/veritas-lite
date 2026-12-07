@@ -6,7 +6,8 @@ License: Apache-2.0 (see LICENSE and NOTICE).
 Default stdout is international ASCII: `OK\\n` (exit 0) or `FAIL\\n` (exit 1),
 with a single machine-readable reason token on stderr when failing:
 `SCHEMA`, `SCALAR_TRUTH`, `LEGACY_NONCANONICAL`, `SELF_CERTIFIED`,
-`HASH_MISMATCH`, `SEAL`, `SIGNATURE`, `USAGE`.
+`SCORE_MISMATCH`, `HASH_MISMATCH`, `SEAL`, `SIGNATURE`,
+`PQC_BACKEND_UNAVAILABLE`, `PQC_REQUIRED_DOWNGRADE_REJECTED`, `USAGE`.
 
 Optional `--legacy-pl-check` outputs legacy Polish tokens (`zgodne\\n` / `niezgodne\\n`)
 for backward compatibility with archived CHECK-V1 audit scripts.

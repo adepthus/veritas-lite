@@ -431,6 +431,7 @@ def build_epoch_batch(
     require_signatures: bool = False,
     require_envelope_signature: bool = False,
     require_canonical_mass: bool = False,
+    require_pqc: bool = False,
 ) -> Dict[str, Any]:
     """Batch flight-recorder chain steps, signed bundles, and/or raw SHA-256 digests into one Merkle epoch.
 
@@ -466,6 +467,7 @@ def build_epoch_batch(
                 require_signature=bool(require_signatures),
                 require_envelope_signature=bool(require_envelope_signature),
                 require_canonical_mass=bool(require_canonical_mass),
+                require_pqc=bool(require_pqc),
             )
             if b_errs:
                 raise ValueError(f"Bundle verification failed ({bp}): {'; '.join(b_errs)}")

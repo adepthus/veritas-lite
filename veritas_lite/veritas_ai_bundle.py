@@ -80,6 +80,54 @@ def _blake2b_file(path: str, digest_size: int = 32) -> str:
     return h.hexdigest()
 
 
+def _enforce_builder_pqc_verifiability(
+    em_dict: Dict[str, Any],
+    *,
+    verifiability_evidence: Optional[Dict[str, Any]],
+    claimant_pqc_pubkeys: Sequence[str],
+    bundle_digest: Optional[str],
+    content_sha256: Optional[str],
+) -> Dict[str, Any]:
+    """Fail-closed builder guard: validate PQC evidence lazily and demote invalid/self-certified state to UNVERIFIED."""
+    verif = em_dict.get("m_verifiability")
+    if not isinstance(verif, dict):
+        return em_dict
+    state = str(verif.get("state") or "").strip().upper()
+    if state == "UNVERIFIED":
+        return em_dict
+    ev = verifiability_evidence if isinstance(verifiability_evidence, dict) else {}
+    if not ev:
+        return em_dict
+
+    from .pqc_core import evidence_has_pqc_fields
+
+    if not evidence_has_pqc_fields(ev):
+        return em_dict
+
+    from ._engine.constants import UNVERIFIED_CONTENT_NOTICE
+    from .pqc_core import validate_pqc_verifiability_evidence
+
+    eff_target = str(
+        bundle_digest or ev.get("bundle_digest") or content_sha256 or ev.get("content_sha256") or ""
+    ).strip().lower()
+    pqc_errs = validate_pqc_verifiability_evidence(
+        state,
+        ev,
+        claimant_pqc_pubkeys=list(claimant_pqc_pubkeys),
+        eff_target_digest=eff_target,
+        require_pqc=False,
+    )
+    if pqc_errs:
+        em_dict["m_verifiability"] = {
+            "state": "UNVERIFIED",
+            "mechanism": None,
+            "evidence_ref": None,
+            "notice": UNVERIFIED_CONTENT_NOTICE,
+        }
+        em_dict["warning_unverified"] = True
+    return em_dict
+
+
 def build_epistemic_mass_section(
     *,
     seal: Optional[Dict[str, Any]] = None,
@@ -131,7 +179,13 @@ def build_epistemic_mass_section(
         bundle_digest=bundle_digest,
         content_sha256=content_sha256,
     )
-    return em.to_dict()
+    return _enforce_builder_pqc_verifiability(
+        em.to_dict(),
+        verifiability_evidence=verifiability_evidence,
+        claimant_pqc_pubkeys=[],
+        bundle_digest=bundle_digest,
+        content_sha256=content_sha256,
+    )
 
 
 def build_ai_bundle(
@@ -177,6 +231,19 @@ def build_ai_bundle(
         from .crypto_core import KEY_TYPE_BIP340_UNTWEAKED, xonly_pubkey_from_privkey
 
         signer_pub_hex = xonly_pubkey_from_privkey(sign_privkey).hex()
+        for pk_field in ("pubkey_xonly", "taproot_xonly"):
+            existing_pk = eff_identity.get(pk_field)
+            if existing_pk is not None and str(existing_pk).strip():
+                if not isinstance(existing_pk, str) or existing_pk.strip().lower() != signer_pub_hex:
+                    raise ValueError(
+                        f"identity.{pk_field} conflicts with pubkey derived from sign_privkey"
+                    )
+        existing_kt = eff_identity.get("key_type")
+        if existing_kt is not None and str(existing_kt).strip():
+            if not isinstance(existing_kt, str) or existing_kt.strip().lower() != KEY_TYPE_BIP340_UNTWEAKED:
+                raise ValueError(
+                    f"identity.key_type conflicts with expected {KEY_TYPE_BIP340_UNTWEAKED!r}"
+                )
         eff_identity.setdefault("pubkey_xonly", signer_pub_hex)
         eff_identity.setdefault("taproot_xonly", signer_pub_hex)
         eff_identity.setdefault("key_type", KEY_TYPE_BIP340_UNTWEAKED)
@@ -201,6 +268,18 @@ def build_ai_bundle(
             raise ValueError(f"Invalid pqc_pubkey: {pk_err}")
         if pqc_pub_hex != derived_pqc_pub:
             raise ValueError("Provided pqc_pubkey does not match sign_pqc_privkey")
+        existing_alg = eff_identity.get("pqc_alg")
+        if existing_alg is not None and str(existing_alg).strip():
+            if not isinstance(existing_alg, str) or existing_alg.strip() != PQC_ALG_SLH_DSA_SHA2_128S:
+                raise ValueError(
+                    f"identity.pqc_alg conflicts with {PQC_ALG_SLH_DSA_SHA2_128S!r}"
+                )
+        existing_pqc_pk = eff_identity.get("pqc_pubkey")
+        if existing_pqc_pk is not None and str(existing_pqc_pk).strip():
+            if not isinstance(existing_pqc_pk, str) or existing_pqc_pk != pqc_pub_hex:
+                raise ValueError(
+                    "identity.pqc_pubkey conflicts with pubkey derived from sign_pqc_privkey"
+                )
         eff_identity.setdefault("pqc_alg", PQC_ALG_SLH_DSA_SHA2_128S)
         eff_identity.setdefault("pqc_pubkey", pqc_pub_hex)
 
@@ -255,6 +334,20 @@ def build_ai_bundle(
             bundle_digest=b_digest,
             content_sha256=(sha or "").lower() or None,
         )
+        claimant_pqc_list: List[str] = []
+        raw_ident_pqc = eff_identity.get("pqc_pubkey")
+        if isinstance(raw_ident_pqc, str) and raw_ident_pqc.strip():
+            claimant_pqc_list.append(raw_ident_pqc.strip())
+        if pqc_pub_hex and pqc_pub_hex not in claimant_pqc_list:
+            claimant_pqc_list.append(pqc_pub_hex)
+        if claimant_pqc_list:
+            _enforce_builder_pqc_verifiability(
+                epistemic_mass,
+                verifiability_evidence=verifiability_evidence,
+                claimant_pqc_pubkeys=claimant_pqc_list,
+                bundle_digest=b_digest,
+                content_sha256=(sha or "").lower() or None,
+            )
     bundle["epistemic_mass"] = epistemic_mass
 
     if sign_privkey is not None and sha and signer_pub_hex:

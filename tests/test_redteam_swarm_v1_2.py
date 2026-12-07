@@ -847,5 +847,275 @@ def test_iter4_low_flight_recorder_bool_index_and_agent_gate_type_escape():
     assert _canonical_json_bytes(b"abc") != _canonical_json_bytes({"__type__": "bytes_b64", "v": "YWJj"})
 
 
+# ── v1.2.0 Polish Round: Type Guards, Quorum Cardinality, Builder & Batch Parity ──
+
+def test_polish_stream_expected_pubkey_type_validation_and_exit_code(tmp_path):
+    import json
+    from veritas_lite.stream import main as stream_cli_main
+
+    sk = bytes.fromhex("71" * 32)
+    s_a = VeritasStream("polish-stream", privkey=sk, checkpoint_interval=1)
+    s_a.append(b"chunk-a")
+    cp_a = s_a.close()
+    doc_a = s_a.to_dict()
+
+    for bad_pk in (b"bytes-not-str", 123, "", "not-hex"):
+        ok, errs = verify_stream(doc_a, expected_pubkey=bad_pk)  # type: ignore[arg-type]
+        assert ok is False and errs, f"Accepted invalid expected_pubkey={bad_pk!r}"
+
+    for bad_pqc in (b"bytes-not-str", 123, "", "AA" * 32):
+        ok, errs = verify_stream(doc_a, expected_pqc_pubkey=bad_pqc)  # type: ignore[arg-type]
+        assert ok is False and errs, f"Accepted invalid expected_pqc_pubkey={bad_pqc!r}"
+
+    # detect-equivocation exit codes: 0 when honest/no equivocation, 3 when equivocation detected
+    s_b = VeritasStream("polish-stream", privkey=sk, checkpoint_interval=1)
+    s_b.append(b"chunk-b-FORK")
+    cp_b = s_b.close()
+
+    cp_a_path = tmp_path / "cp_a.json"
+    cp_b_path = tmp_path / "cp_b.json"
+    cp_a_path.write_text(json.dumps(cp_a), encoding="utf-8")
+    cp_b_path.write_text(json.dumps(cp_b), encoding="utf-8")
+
+    assert stream_cli_main(["detect-equivocation", str(cp_a_path), str(cp_a_path)]) == 0
+    assert stream_cli_main(["detect-equivocation", str(cp_a_path), str(cp_b_path)]) == 3
+
+
+def test_polish_pqc_hybrid_quorum_cardinality_parity_e2e():
+    _require_pqc_or_skip()
+    from veritas_lite.crypto_core import sign_schnorr
+    from veritas_lite.veritas_ai_bundle import build_epistemic_mass_section, compute_bundle_digest
+    from veritas_lite.veritas_engine import canonical_settlement_message
+
+    author_sk = bytes.fromhex("72" * 32)
+    author_pqc_sk = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+    author_pk = xonly_pubkey_from_privkey(author_sk).hex()
+
+    v1_sk, v2_sk, v3_sk = bytes.fromhex("73" * 32), bytes.fromhex("74" * 32), bytes.fromhex("75" * 32)
+    v1_pqc_sk = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+    v2_pqc_sk = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+
+    base = build_ai_bundle(
+        content_bytes=b"polish quorum cardinality\n",
+        created_at="2026-12-07T10:00:00Z",
+        ai_claim="quorum cardinality check",
+        sign_privkey=author_sk,
+        sign_pqc_privkey=author_pqc_sk,
+    )
+    base["content_utf8"] = "polish quorum cardinality\n"
+    bd = compute_bundle_digest(base)
+
+    # 3 BIP-340 signers vs only 2 PQC signers in SETTLED_BY_CONSENSUS
+    ev_2v2 = sign_settlement_evidence_v2(
+        VerifiabilityState.SETTLED_BY_CONSENSUS.value,
+        bundle_digest=bd,
+        mechanism="voice_power_kuhnian_window",
+        evidence_ref="aa" * 32,
+        signer_privkeys=[v1_sk, v2_sk],
+        pqc_signer_privkeys=[v1_pqc_sk, v2_pqc_sk],
+        window_blocks=144,
+    )
+    v3_pk = xonly_pubkey_from_privkey(v3_sk).hex()
+    msg_v1 = canonical_settlement_message(
+        VerifiabilityState.SETTLED_BY_CONSENSUS.value,
+        bd,
+        "voice_power_kuhnian_window",
+        "aa" * 32,
+        "",
+        window_blocks=144,
+    )
+    ev_3bip_2pqc = copy.deepcopy(ev_2v2)
+    ev_3bip_2pqc["quorum_pubkeys"].append(v3_pk)
+    ev_3bip_2pqc["quorum_sigs"][v3_pk] = sign_schnorr(v3_sk, msg_v1).hex()
+
+    b_cons = copy.deepcopy(base)
+    b_cons["epistemic_mass"] = build_epistemic_mass_section(
+        seal=base["seal"],
+        l1=base["l1"],
+        verifiability_state=VerifiabilityState.SETTLED_BY_CONSENSUS.value,
+        verifiability_evidence=ev_3bip_2pqc,
+        claimant_pubkey=author_pk,
+        bundle_digest=bd,
+        content_sha256=base["content_sha256"],
+    )
+    assert b_cons["epistemic_mass"]["m_verifiability"]["state"] == VerifiabilityState.UNVERIFIED.value
+    # Also simulate post-build tampering directly on the bundle
+    b_tampered = copy.deepcopy(base)
+    b_tampered["epistemic_mass"]["m_verifiability"] = {
+        "state": VerifiabilityState.SETTLED_BY_CONSENSUS.value,
+        "notice": "tampered partial hybrid quorum",
+        **ev_3bip_2pqc,
+    }
+    errs, _ = verify_bundle_dict(b_tampered, require_pqc=True)
+    assert any("cardinality mismatch" in e for e in errs), errs
+    assert check_document(b_tampered, require_pqc=True)[0] is False
+
+    # 2 BIP-340 signers vs 1 PQC signer in SETTLED_BY_ORACLE
+    ev_1v1 = sign_settlement_evidence_v2(
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        bundle_digest=bd,
+        mechanism="level0_bonded_oracle",
+        evidence_ref="bb" * 32,
+        resolution_hash="cc" * 32,
+        signer_privkeys=[v1_sk],
+        pqc_signer_privkeys=[v1_pqc_sk],
+    )
+    msg_oracle_v1 = canonical_settlement_message(
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        bd,
+        "level0_bonded_oracle",
+        "bb" * 32,
+        "cc" * 32,
+    )
+    ev_oracle_mismatch = copy.deepcopy(ev_1v1)
+    v2_pk = xonly_pubkey_from_privkey(v2_sk).hex()
+    ev_oracle_mismatch["verifier_pubkeys"].append(v2_pk)
+    ev_oracle_mismatch["verifier_sigs"][v2_pk] = sign_schnorr(v2_sk, msg_oracle_v1).hex()
+
+    b_oracle = copy.deepcopy(base)
+    b_oracle["epistemic_mass"]["m_verifiability"] = {
+        "state": VerifiabilityState.SETTLED_BY_ORACLE.value,
+        "notice": "tampered oracle hybrid quorum",
+        **ev_oracle_mismatch,
+    }
+    errs_o, _ = verify_bundle_dict(b_oracle, require_pqc=True)
+    assert any("cardinality mismatch" in e for e in errs_o), errs_o
+    assert check_document(b_oracle, require_pqc=True)[0] is False
+
+
+def test_polish_build_ai_bundle_identity_conflicts_and_pqc_demotion():
+    _require_pqc_or_skip()
+    from veritas_lite.veritas_ai_bundle import compute_bundle_digest
+
+    sk_a = bytes.fromhex("76" * 32)
+    sk_b = bytes.fromhex("77" * 32)
+    pk_b = xonly_pubkey_from_privkey(sk_b).hex()
+    kp_a = generate_pqc_keypair()
+    kp_b = generate_pqc_keypair()
+    sk_pqc_a = bytes.fromhex(kp_a["pqc_privkey_hex"])
+
+    for bad_ident in (
+        {"pubkey_xonly": pk_b},
+        {"taproot_xonly": pk_b},
+        {"key_type": "taproot-tweaked"},
+    ):
+        with pytest.raises(ValueError, match="conflicts"):
+            build_ai_bundle(
+                content_bytes=b"conflict check",
+                identity=bad_ident,
+                sign_privkey=sk_a,
+            )
+
+    for bad_pqc_ident in (
+        {"pqc_alg": "ML-DSA-44"},
+        {"pqc_pubkey": kp_b["pqc_pubkey"]},
+    ):
+        with pytest.raises(ValueError, match="conflicts"):
+            build_ai_bundle(
+                content_bytes=b"pqc conflict check",
+                identity=bad_pqc_ident,
+                sign_privkey=sk_a,
+                sign_pqc_privkey=sk_pqc_a,
+            )
+
+    # Dual Anti-Self-Certification in PQC: claimant's own PQC key signs settlement -> demoted to UNVERIFIED in builder
+    draft = build_ai_bundle(
+        content_bytes=b"builder pqc demotion\n",
+        created_at="2026-12-07T10:05:00Z",
+        sign_privkey=sk_a,
+        sign_pqc_privkey=sk_pqc_a,
+    )
+    bd = compute_bundle_digest(draft)
+    self_cert_pqc_ev = sign_settlement_evidence_v2(
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        bundle_digest=bd,
+        mechanism="level0_bonded_oracle",
+        evidence_ref="dd" * 32,
+        resolution_hash="ee" * 32,
+        signer_privkeys=[sk_b],
+        pqc_signer_privkeys=[sk_pqc_a],
+    )
+    built = build_ai_bundle(
+        content_bytes=b"builder pqc demotion\n",
+        created_at="2026-12-07T10:05:00Z",
+        verifiability_state=VerifiabilityState.SETTLED_BY_ORACLE.value,
+        verifiability_evidence=self_cert_pqc_ev,
+        sign_privkey=sk_a,
+        sign_pqc_privkey=sk_pqc_a,
+    )
+    assert built["epistemic_mass"]["m_verifiability"]["state"] == VerifiabilityState.UNVERIFIED.value
+    assert "verifier_pqc_sigs" not in built["epistemic_mass"]["m_verifiability"]
+    assert verify_bundle_dict(built, require_pqc=True)[0] == []
+
+
+def test_polish_batch_require_pqc_cli_and_engine(tmp_path):
+    _require_pqc_or_skip()
+    import json
+    from veritas_lite.cli import main as cli_main
+    from veritas_lite.timestamp_engine import build_epoch_batch, verify_epoch_batch
+
+    sk_bip = bytes.fromhex("78" * 32)
+    sk_pqc = bytes.fromhex(generate_pqc_keypair()["pqc_privkey_hex"])
+
+    v1_bundle = build_ai_bundle(
+        content_bytes=b"batch v1 payload",
+        ai_claim="v1 bundle",
+        sign_privkey=sk_bip,
+    )
+    v2_bundle = build_ai_bundle(
+        content_bytes=b"batch v2 payload",
+        ai_claim="v2 bundle",
+        sign_privkey=sk_bip,
+        sign_pqc_privkey=sk_pqc,
+    )
+    v1_path = tmp_path / "v1.json"
+    v2_path = tmp_path / "v2.json"
+    out_path = tmp_path / "epoch.json"
+    v1_path.write_text(json.dumps(v1_bundle), encoding="utf-8")
+    v2_path.write_text(json.dumps(v2_bundle), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=PQC_REQUIRED_DOWNGRADE_REJECTED):
+        build_epoch_batch(bundle_paths=[str(v1_path)], require_pqc=True)
+
+    assert cli_main(["batch", "--bundle", str(v1_path), "--require-pqc"]) == 1
+
+    assert (
+        cli_main([
+            "batch",
+            "--bundle",
+            str(v2_path),
+            "--require-signatures",
+            "--require-envelope-signature",
+            "--require-pqc",
+            "-o",
+            str(out_path),
+        ])
+        == 0
+    )
+    epoch_doc = json.loads(out_path.read_text(encoding="utf-8"))
+    assert verify_epoch_batch(epoch_doc) == (True, [])
+
+
+def test_polish_verify_release_ignores_untracked_zip(tmp_path):
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import verify_release  # type: ignore[import-not-found]
+
+    (tmp_path / "good.txt").write_text("ok\n", encoding="utf-8")
+    (tmp_path / "veritas_lite.zip").write_bytes(b"PK\x03\x04dummy-zip")
+    rels = [rel for rel, _ in verify_release.collect_release_files(tmp_path)]
+    assert "good.txt" in rels
+    assert "veritas_lite.zip" not in rels
+
+    sums_lines = (repo_root / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    assert not any(line.endswith("veritas_lite.zip") for line in sums_lines)
+
+
+
 
 

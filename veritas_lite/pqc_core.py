@@ -370,6 +370,7 @@ def sign_challenge_evidence_v2(
 ) -> Dict[str, Any]:
     """Create a hybrid BIP-340 + SLH-DSA-SHA2-128s CHALLENGED evidence payload."""
     from .crypto_core import sign_schnorr, xonly_pubkey_from_privkey
+    from ._engine.attestation import canonical_challenge_message
     from ._engine.constants import _has_control_chars, _is_hex64
 
     if _has_control_chars(challenge_txid) or _has_control_chars(counter_seal_id):
@@ -394,10 +395,7 @@ def sign_challenge_evidence_v2(
         pqc_pub_hex = derived_pub_hex
 
     pub_hex = xonly_pubkey_from_privkey(challenger_privkey).hex()
-    msg_v1 = (
-        f"veritas/challenge/v1\n"
-        + json.dumps({"target_digest": target, "challenge_ref": ref}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    ).encode("utf-8")
+    msg_v1 = canonical_challenge_message(target, ref)
     msg_v2 = canonical_challenge_message_v2(target, ref)
 
     sig_v1 = sign_schnorr(challenger_privkey, msg_v1).hex()
@@ -631,12 +629,15 @@ def validate_pqc_verifiability_evidence(
         return errs
 
     if state in ("SETTLED_BY_ORACLE", "SETTLED_BY_CONSENSUS"):
+        from ._engine.constants import _is_hex64
+
         if scheme != SETTLEMENT_ATTESTATION_SCHEME_V2:
             errs.append(
                 f"epistemic_mass.m_verifiability: {state} v2 requires attestation_scheme={SETTLEMENT_ATTESTATION_SCHEME_V2!r}"
             )
         pk_field = "verifier_pqc_pubkeys" if state == "SETTLED_BY_ORACLE" else "quorum_pqc_pubkeys"
         sig_field = "verifier_pqc_sigs" if state == "SETTLED_BY_ORACLE" else "quorum_pqc_sigs"
+        bip_pk_field = "verifier_pubkeys" if state == "SETTLED_BY_ORACLE" else "quorum_pubkeys"
         mechanism = str(ev.get("mechanism") or "").strip()
         req_count = 2 if (state == "SETTLED_BY_CONSENSUS" or mechanism == "multiparty_witness_quorum") else 1
 
@@ -647,6 +648,19 @@ def validate_pqc_verifiability_evidence(
             claimant_pqc_set=claimant_pqc_set,
             errs=errs,
         )
+        raw_bip_pks = ev.get(bip_pk_field)
+        if not isinstance(raw_bip_pks, (list, tuple)) or not raw_bip_pks:
+            errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires non-empty '{bip_pk_field}'")
+            unique_bip_pks: List[str] = []
+        else:
+            unique_bip_pks = list(
+                dict.fromkeys(str(pk).strip().lower() for pk in raw_bip_pks if _is_hex64(pk))
+            )
+        if independent_pqc and len(independent_pqc) != len(unique_bip_pks):
+            errs.append(
+                f"epistemic_mass.m_verifiability: {state} v2 hybrid quorum cardinality mismatch "
+                f"({bip_pk_field}={len(unique_bip_pks)} vs {pk_field}={len(independent_pqc)})"
+            )
         raw_sigs = ev.get(sig_field)
         if not isinstance(raw_sigs, dict) or not raw_sigs:
             errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires '{sig_field}' mapping pubkey->base64")

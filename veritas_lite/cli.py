@@ -25,6 +25,7 @@ import json
 import os
 import secrets
 import sys
+from typing import Optional
 
 from . import __version__
 from ._json_strict import strict_json_load_file
@@ -315,6 +316,7 @@ def _cmd_batch(args) -> int:
             require_signatures=args.require_signatures,
             require_envelope_signature=args.require_envelope_signature,
             require_canonical_mass=args.require_canonical_mass,
+            require_pqc=args.require_pqc,
         )
     except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
         print(f"FAIL batch: {exc}", file=sys.stderr)
@@ -452,6 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--require-signatures", action="store_true", help="Require BIP-340 signatures on batched chain steps and bundles")
     batch.add_argument("--require-envelope-signature", action="store_true", help="Require veritas/bundle-sig/v1 envelope signatures on batched bundles")
     batch.add_argument("--require-canonical-mass", action="store_true", help="Require canonical epistemic_mass recomputation on batched bundles")
+    batch.add_argument("--require-pqc", action="store_true", help="Require hybrid veritas/bundle-sig/v2 PQC attestations on batched bundles")
     batch.add_argument("-o", "--out", help="Write veritas_epoch_batch_v1 JSON to file")
     batch.set_defaults(func=_cmd_batch)
 

@@ -26,7 +26,7 @@ EXCLUDED_DIR_NAMES = frozenset({
     "dist",
 })
 
-EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo")
+EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo", ".zip")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
