@@ -1,4 +1,5 @@
 import VeritasFormal.Primitives
 import VeritasFormal.CheckV1
 import VeritasFormal.ToolGate
+import VeritasFormal.StreamV1
 import VeritasFormal.AxiomCheck

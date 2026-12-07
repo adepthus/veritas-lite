@@ -19,6 +19,7 @@ $$\frac{\partial M_{\text{verifiability}}}{\partial M_{\text{irreversibility}}} 
    - Leaves in the incremental **RFC 6962** Merkle tree (`0x00 || leaf_32B` and `0x01 || left || right`, reused directly from `timestamp_engine.py`) commit to `bytes.fromhex(chunk_hash)`.
 2. **Amortized Checkpoints (`veritas/stream-checkpoint/v1` and `v2`):**
    - Signed every $K$ chunks (`checkpoint_interval`) and at terminal `EOS` (`is_eos=True`).
+   - **Single-Version Lock & Tip Coverage:** Every stream commits to a single immutable scheme (`v1` OR `v2`) at `checkpoints[0]` (both mid-stream `v2 -> v1` downgrades and `v1 -> v2` upgrades fail closed), and the last checkpoint MUST cover the final chunk (`last_cp.seq == final_seq`) even when verifying with `--allow-open` / `require_eos=False`.
    - `v1`: `BIP-340` Schnorr over `"veritas/stream-checkpoint/v1\n" + canonical_json(...)`.
    - `v2`: Hybrid `BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s` (`pqc_core.py`, pure `ctx = b""`) over the fixed 58-byte preimage `b"veritas/stream-checkpoint/v2" + sha256(canonical_json(...))`, obeying `--require-pqc` (`PQC_REQUIRED_DOWNGRADE_REJECTED`) and fail-closed `PQC_BACKEND_UNAVAILABLE`.
 3. **Truncation Protection (`EOS`):**
@@ -33,7 +34,7 @@ $$\frac{\partial M_{\text{verifiability}}}{\partial M_{\text{irreversibility}}} 
 ## 3. Corrupt-Curator `EQUIVOCATION_PROOF` (`veritas_equivocation_proof_v1`)
 
 A pure offline verifier `verify_equivocation_proof(proof)` rejects false accusations (`anti-framing`: both embedded checkpoint signatures MUST verify cryptographically!) and convicts a curator whose signer (`pubkey` OR `pqc_pubkey`) issued:
-- **`EQUIVOCATION_SAME_SEQ`:** two valid checkpoints at `seq_a == seq_b` with differing `tree_root`, `is_eos`, or `last_chunk_hash`.
+- **`EQUIVOCATION_SAME_SEQ`:** two valid checkpoints at `seq_a == seq_b` with differing `tree_root` or `last_chunk_hash` (an honest `close()` transitioning `is_eos: False -> True` at identical `(seq, tree_root, last_chunk_hash)` is a valid lifecycle closure, not equivocation).
 - **`EQUIVOCATION_POST_EOS`:** two valid checkpoints with `seq_a < seq_b` where `cp_a.is_eos == True`.
 - **`EQUIVOCATION_INCONSISTENT_HISTORY`:** two valid checkpoints with `seq_a < seq_b` together with `second_leaf_hashes` committing to `cp_b.tree_root` whose prefix root fails to match `cp_a.tree_root` and fails RFC 6962 consistency proof verification.
 

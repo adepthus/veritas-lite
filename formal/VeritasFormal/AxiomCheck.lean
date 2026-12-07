@@ -6,6 +6,7 @@
 
 import VeritasFormal.CheckV1
 import VeritasFormal.ToolGate
+import VeritasFormal.StreamV1
 
 namespace VeritasFormal
 
@@ -34,5 +35,15 @@ namespace VeritasFormal
 #print axioms non_vacuity_checkV1_consensus_accepted
 #print axioms non_vacuity_tool_gate_executes
 #print axioms non_vacuity_hybrid_v2_accepts
+#print axioms stream_single_scheme_immutability
+#print axioms stream_require_pqc_enforces_hybrid_v2
+#print axioms stream_tip_coverage_and_eos
+#print axioms stream_honest_close_not_equivocation
+#print axioms stream_equivocation_anti_framing
+#print axioms stream_epistemic_orthogonality
+#print axioms non_vacuity_stream_v1_accepted
+#print axioms non_vacuity_stream_v2_accepted
+#print axioms non_vacuity_stream_honest_close
+#print axioms non_vacuity_stream_equivocation_accepted
 
 end VeritasFormal

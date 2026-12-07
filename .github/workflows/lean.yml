@@ -56,8 +56,8 @@ jobs:
               print("FAIL: sorryAx detected in lake build output!", file=sys.stderr)
               sys.exit(1)
           axiom_lines = [ln for ln in log.splitlines() if "depends on axioms:" in ln or "does not depend on any axioms" in ln]
-          if len(axiom_lines) < 25:
-              print(f"FAIL: expected >= 25 #print axioms lines, got {len(axiom_lines)}", file=sys.stderr)
+          if len(axiom_lines) < 35:
+              print(f"FAIL: expected >= 35 #print axioms lines, got {len(axiom_lines)}", file=sys.stderr)
               sys.exit(1)
           allowed = {"propext", "Quot.sound", "Classical.choice"}
           for ln in axiom_lines:
