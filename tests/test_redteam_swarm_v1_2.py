@@ -8,7 +8,14 @@ import os
 import pytest
 
 from veritas_lite import pqc_core
-from veritas_lite.pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED, generate_pqc_keypair
+from veritas_lite.crypto_core import xonly_pubkey_from_privkey
+from veritas_lite.pqc_core import (
+    BUNDLE_SIG_SCHEME_V2,
+    PQC_REQUIRED_DOWNGRADE_REJECTED,
+    generate_pqc_keypair,
+    sign_settlement_evidence_v2,
+    validate_pqc_verifiability_evidence,
+)
 from veritas_lite.stream import (
     ERR_EQUIVOCATION_SAME_SEQ,
     STREAM_CHECKPOINT_SCHEME_V1,
@@ -19,6 +26,9 @@ from veritas_lite.stream import (
     verify_equivocation_proof,
     verify_stream,
 )
+from veritas_lite.veritas_ai_bundle import build_ai_bundle
+from veritas_lite.veritas_ai_verify import verify_bundle_dict
+from veritas_lite.veritas_engine import VerifiabilityState, sign_settlement_evidence
 
 
 def _require_pqc_or_skip():
@@ -182,4 +192,118 @@ def test_iter2_stream_rejects_bool_seq_type_confusion():
     doc["chunks"][1]["seq"] = True
     ok, errs = verify_stream(doc, require_eos=True)
     assert ok is False and errs
+
+
+# ── Iteration 3: PQC Field Smuggling, Extra Sigs & Claimant Field Validation ──
+
+def test_iter3_pqc_fields_on_unverified_state_fail_closed():
+    ev = {
+        "pqc_alg": "SLH-DSA-SHA2-128s",
+        "verifier_pqc_pubkeys": ["ab" * 32],
+    }
+    errs = validate_pqc_verifiability_evidence(
+        "UNVERIFIED",
+        ev,
+        claimant_pqc_pubkeys=[],
+        eff_target_digest="cd" * 32,
+        require_pqc=False,
+    )
+    assert errs
+
+
+def test_iter3_malformed_or_uppercase_claimant_pqc_pubkey_fails_closed():
+    _require_pqc_or_skip()
+
+    verifier_bip = bytes.fromhex("41" * 32)
+    verifier_pqc = generate_pqc_keypair()
+    sk_pqc_v = bytes.fromhex(verifier_pqc["pqc_privkey_hex"])
+    target_digest = "ee" * 32
+
+    ev = sign_settlement_evidence_v2(
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        bundle_digest=target_digest,
+        mechanism="oracle_signed_attestation",
+        evidence_ref="12" * 32,
+        resolution_hash="34" * 32,
+        signer_privkeys=[verifier_bip],
+        pqc_signer_privkeys=[sk_pqc_v],
+    )
+    assert (
+        validate_pqc_verifiability_evidence(
+            "SETTLED_BY_ORACLE",
+            ev,
+            claimant_pqc_pubkeys=[],
+            eff_target_digest=target_digest,
+        )
+        == []
+    )
+
+    for bad_cpk in (verifier_pqc["pqc_pubkey"].upper(), "not-hex", ""):
+        mutated = copy.deepcopy(ev)
+        mutated["claimant_pqc_pubkey"] = bad_cpk
+        errs = validate_pqc_verifiability_evidence(
+            "SETTLED_BY_ORACLE",
+            mutated,
+            claimant_pqc_pubkeys=[],
+            eff_target_digest=target_digest,
+        )
+        assert errs, f"Accepted invalid ev.claimant_pqc_pubkey={bad_cpk!r}"
+
+
+def test_iter3_extra_or_claimant_key_in_verifier_pqc_sigs_fails_closed():
+    _require_pqc_or_skip()
+
+    verifier_bip = bytes.fromhex("42" * 32)
+    verifier_pqc = generate_pqc_keypair()
+    sk_pqc_v = bytes.fromhex(verifier_pqc["pqc_privkey_hex"])
+    claimant_pqc = generate_pqc_keypair()["pqc_pubkey"]
+    target_digest = "ef" * 32
+
+    ev = sign_settlement_evidence_v2(
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        bundle_digest=target_digest,
+        mechanism="oracle_signed_attestation",
+        evidence_ref="56" * 32,
+        resolution_hash="78" * 32,
+        signer_privkeys=[verifier_bip],
+        pqc_signer_privkeys=[sk_pqc_v],
+    )
+
+    # Inject unlisted extra key or claimant's own key into verifier_pqc_sigs
+    for injected_pk in ("ff" * 32, claimant_pqc, "INVALID_KEY"):
+        mutated = copy.deepcopy(ev)
+        mutated["verifier_pqc_sigs"][injected_pk] = mutated["verifier_pqc_sigs"][verifier_pqc["pqc_pubkey"]]
+        errs = validate_pqc_verifiability_evidence(
+            "SETTLED_BY_ORACLE",
+            mutated,
+            claimant_pqc_pubkeys=[claimant_pqc],
+            eff_target_digest=target_digest,
+        )
+        assert errs, f"Accepted unlisted/injected key {injected_pk!r} in verifier_pqc_sigs"
+
+
+def test_iter3_v1_bundle_signature_rejects_smuggled_pqc_fields(tmp_path):
+    target_file = tmp_path / "artifact.bin"
+    target_file.write_bytes(b"iter3 payload bytes\n")
+    sk = bytes.fromhex("43" * 32)
+    pub_hex = xonly_pubkey_from_privkey(sk).hex()
+
+    bundle = build_ai_bundle(
+        content_path=str(target_file),
+        ai_claim="valid v1 claim",
+        identity={"pubkey_xonly": pub_hex, "key_type": "bip340-untweaked-xonly"},
+        sign_privkey=sk,
+    )
+    assert verify_bundle_dict(bundle, content_path=str(target_file), require_envelope_signature=True)[0] == []
+
+    for field, val in (
+        ("pqc_alg", "SLH-DSA-SHA2-128s"),
+        ("pqc_pubkey", "ab" * 32),
+        ("pqc_sig", ""),
+    ):
+        smuggled = copy.deepcopy(bundle)
+        smuggled["signatures"][field] = val
+        errs, _ = verify_bundle_dict(smuggled, content_path=str(target_file), require_envelope_signature=True)
+        assert errs, f"v1 bundle signature accepted smuggled signatures.{field}={val!r}"
+
 

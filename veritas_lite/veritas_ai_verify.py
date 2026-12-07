@@ -749,6 +749,15 @@ def verify_bundle_dict(
                     )
                 continue
 
+            if scheme in (BUNDLE_SIG_SCHEME_V1, "") and any(
+                e.get(k) is not None for k in ("pqc_alg", "explicit_pqc_pubkey", "pqc_sig")
+            ):
+                errs.append(
+                    f"signatures[{idx}]: non-v2 signature must not contain PQC fields "
+                    "(pqc_alg/pqc_pubkey/pqc_sig)"
+                )
+                continue
+
             if scheme == BUNDLE_SIG_SCHEME_V1:
                 if require_pqc:
                     from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED

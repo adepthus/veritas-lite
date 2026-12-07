@@ -565,13 +565,22 @@ def validate_pqc_verifiability_evidence(
                 f"{state} requires hybrid PQC attestation under require_pqc=True"
             )
         return errs
+    if state == "UNVERIFIED":
+        errs.append(
+            "epistemic_mass.m_verifiability: UNVERIFIED must not contain PQC attestation fields"
+        )
+        return errs
 
     claimant_pqc_set = {
         str(pk) for pk in claimant_pqc_pubkeys if validate_pqc_pubkey_hex(pk)[1] is None
     }
-    ev_claimant_pqc = ev.get("claimant_pqc_pubkey")
-    if ev_claimant_pqc is not None and validate_pqc_pubkey_hex(ev_claimant_pqc)[1] is None:
-        claimant_pqc_set.add(ev_claimant_pqc)
+    if "claimant_pqc_pubkey" in ev and ev.get("claimant_pqc_pubkey") is not None:
+        ev_claimant_pqc = ev.get("claimant_pqc_pubkey")
+        _, cpk_err = validate_pqc_pubkey_hex(ev_claimant_pqc)
+        if cpk_err:
+            errs.append(f"epistemic_mass.m_verifiability: invalid claimant_pqc_pubkey ({cpk_err})")
+        else:
+            claimant_pqc_set.add(ev_claimant_pqc)
 
     alg_err = validate_pqc_alg(ev.get("pqc_alg"))
     if alg_err:
@@ -630,6 +639,14 @@ def validate_pqc_verifiability_evidence(
         if not isinstance(raw_sigs, dict) or not raw_sigs:
             errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires '{sig_field}' mapping pubkey->base64")
             return errs
+
+        independent_pqc_set = set(independent_pqc)
+        for extra_pk in raw_sigs.keys():
+            if not isinstance(extra_pk, str) or extra_pk not in independent_pqc_set:
+                errs.append(
+                    f"epistemic_mass.m_verifiability: unexpected or claimant PQC key "
+                    f"in '{sig_field}' ({str(extra_pk)[:16]}...)"
+                )
 
         parsed_entries: List[Tuple[bytes, bytes, str]] = []
         for pk_hex in independent_pqc:
