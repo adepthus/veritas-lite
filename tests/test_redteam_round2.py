@@ -427,18 +427,18 @@ def test_rt5_async_cancelled_error_recorded_and_audit_failure_wrapped(tmp_path: 
     chain_file = tmp_path / "async_flight.jsonl"
     gate = VeritasToolGate(str(chain_file), privkey=ATTACKER_PRIV, require_signed_precommit=True)
 
-    async def slow_tool():
-        await asyncio.sleep(10)
-
     async def run_cancel():
+        started = asyncio.Event()
+
+        async def slow_tool():
+            started.set()
+            await asyncio.sleep(10)
+
         task = asyncio.create_task(
             gate.call_tool_async("slow_op", slow_tool, hypothesis="test cancel", falsifier="completes")
         )
-        # Wait until precommit is persisted and coroutine is suspended
-        for _ in range(100):
-            if chain_file.exists() and len(load_chain_jsonl(str(chain_file))) >= 1:
-                break
-            await asyncio.sleep(0.01)
+        # Wait deterministically until precommit finished and slow_tool entered execution
+        await asyncio.wait_for(started.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
