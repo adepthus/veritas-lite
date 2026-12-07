@@ -14,7 +14,7 @@ import json
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 SCHEMA = "veritas_ai_bundle_v1"
 BUNDLE_SIG_SCHEME_V1 = "veritas/bundle-sig/v1"
