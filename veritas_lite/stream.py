@@ -432,10 +432,13 @@ def verify_checkpoint(cp: Any, *, require_pqc: bool = False) -> Tuple[bool, List
             return False, [
                 f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: {STREAM_CHECKPOINT_SCHEME_V1} rejected under require_pqc=True"
             ]
-        msg = canonical_checkpoint_bytes_v1(cp)
+        for pqc_field in ("pqc_alg", "pqc_pubkey", "pqc_sig"):
+            if cp.get(pqc_field) is not None:
+                return False, [f"v1 checkpoint must not contain PQC field {pqc_field!r}"]
         try:
+            msg = canonical_checkpoint_bytes_v1(cp)
             ok_sig = verify_schnorr(bytes.fromhex(cp["pubkey"]), msg, bytes.fromhex(cp["schnorr_hex"]))
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             return False, [f"checkpoint BIP-340 verify error: {exc}"]
         return (True, []) if ok_sig else (False, ["checkpoint BIP-340 Schnorr signature INVALID"])
 
@@ -461,10 +464,13 @@ def verify_checkpoint(cp: Any, *, require_pqc: bool = False) -> Tuple[bool, List
         if backend is None:
             return False, [f"{PQC_BACKEND_UNAVAILABLE}: cannot verify {STREAM_CHECKPOINT_SCHEME_V2}"]
 
-        msg_v2 = canonical_checkpoint_bytes_v2(cp)
+        try:
+            msg_v2 = canonical_checkpoint_bytes_v2(cp)
+        except (ValueError, TypeError) as exc:
+            return False, [f"checkpoint canonicalization error: {exc}"]
         try:
             ok_bip = verify_schnorr(bytes.fromhex(cp["pubkey"]), msg_v2, bytes.fromhex(cp["schnorr_hex"]))
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             errs.append(f"checkpoint BIP-340 verify error: {exc}")
             ok_bip = False
         else:
@@ -593,6 +599,11 @@ def verify_stream(
 def _same_curator_signer(cp_a: Mapping[str, Any], cp_b: Mapping[str, Any]) -> bool:
     if cp_a.get("pubkey") == cp_b.get("pubkey"):
         return True
+    if (
+        cp_a.get("scheme") != STREAM_CHECKPOINT_SCHEME_V2
+        or cp_b.get("scheme") != STREAM_CHECKPOINT_SCHEME_V2
+    ):
+        return False
     pa, pb = cp_a.get("pqc_pubkey"), cp_b.get("pqc_pubkey")
     return isinstance(pa, str) and isinstance(pb, str) and bool(pa) and pa == pb
 
