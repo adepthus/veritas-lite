@@ -2,6 +2,15 @@
 
 All notable engineering changes to `veritas-lite` are documented in this file.
 
+## [1.2.2] - 2026-12-08
+
+Post-quantum backend hardening release fixing the `PyCryptodomeBackend` FIPS 205 integration, eliminating silent `TypeError` masking in PQC verification, and enforcing live cross-backend interoperability in CI.
+
+### PQC Hardening & CI Fixes
+- **`PyCryptodomeBackend` FIPS 205 API Fix (`veritas_lite/pqc_core.py`):** Replaced broken `SLHDSA.ParamSet.SLH_DSA_SHA2_128s`, `export_key(format="raw")`, and `SLHDSA.import_key(...)` calls with the verified `pycryptodome>=4.6.0` API (`SLHDSA.SLH_DSA_SHA2_128s`, `SLHDSA.generate(..., threads=...)` with `.pk`/`.sk` raw byte access, `SLHDSA.construct(...)`, and `slhdsa.new(..., context=b"")`), added `threads` validation (`__init__`), and hardened `_probe_pycryptodome()` fail-closed for older `pycryptodome` releases.
+- **Zero Silent `TypeError` Swallowing (`veritas_lite/pqc_core.py`):** Moved `SLHDSA.construct(...)` and `slhdsa.new(...)` outside `try/except` in `PyCryptodomeBackend.verify()` and narrowed both `PyCryptodomeBackend.verify()` and `PqCryptoBackend.verify()` to catch only `ValueError` (`pqcrypto.InvalidSignatureError` subclasses `ValueError`) so API or type mismatches propagate loudly.
+- **Packaging, Docs & Live Interop CI (`pyproject.toml`, `docs/QUANTUM_THREAT_MATRIX.md`, `tests/test_pqc_hybrid_v2.py`, `.github/workflows/ci.yml`):** Added `pqc-pycryptodome = ["pycryptodome>=4.6.0"]` extra, hardened `scripts/verify_release.py` import-isolation check to cover `pqc_core`/`stream`/`pqcrypto`/`Crypto`, added live NIST KAT, corrupted-`PK.root`, `CHECK-V1`/`VERITAS-STREAM-V1` `v2`, `TypeError` propagation, and bidirectional `pqcrypto` <-> `pycryptodome` wire-interoperability tests, and added `test-pqc-pycryptodome` and `test-pqc-interop` GitHub Actions jobs.
+
 ## [1.2.1] - 2026-12-07
 
 Cross-platform CI compatibility and deterministic LF manifest patch release (zero cryptographic or public API changes relative to `v1.2.0`).

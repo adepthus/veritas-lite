@@ -112,17 +112,22 @@ def verify_version_consistency(repo_root: Path) -> str:
 
 
 def verify_core_import_isolation(repo_root: Path) -> None:
-    """Verify in a clean subprocess that core imports never load veritas_lite.extensions."""
+    """Verify in a clean subprocess that core imports never load extensions or PQC backends."""
     probe = (
         "import importlib, sys\n"
-        "for mod in ('veritas_lite', 'veritas_lite.veritas_engine', 'veritas_lite.cli'):\n"
+        "for mod in ('veritas_lite', 'veritas_lite.veritas_engine', 'veritas_lite.cli', 'veritas_lite.pqc_core', 'veritas_lite.stream'):\n"
         "    importlib.import_module(mod)\n"
         "leaked = sorted(\n"
         "    m for m in sys.modules\n"
-        "    if m == 'veritas_lite.extensions' or m.startswith('veritas_lite.extensions.')\n"
+        "    if m == 'veritas_lite.extensions'\n"
+        "    or m.startswith('veritas_lite.extensions.')\n"
+        "    or m == 'pqcrypto'\n"
+        "    or m.startswith('pqcrypto.')\n"
+        "    or m == 'Crypto'\n"
+        "    or m.startswith('Crypto.')\n"
         ")\n"
         "if leaked:\n"
-        "    raise SystemExit(f'Core import loaded optional extensions: {leaked}')\n"
+        "    raise SystemExit(f'Core import loaded optional extensions or PQC backends: {leaked}')\n"
     )
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH", "")
@@ -314,7 +319,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"OK version consistency: v{version}")
 
         verify_core_import_isolation(REPO_ROOT)
-        print("OK core/extensions import isolation: veritas_lite.extensions not loaded")
+        print("OK core import isolation: extensions, pqcrypto, and Crypto not loaded")
 
         run_pytest_and_demo(REPO_ROOT)
         print("OK pytest suite and examples/demo_30s.py")

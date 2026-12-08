@@ -89,23 +89,32 @@ class PqCryptoBackend:
         return sig
 
     def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
-        _check_raw_pk(public_key)
-        _check_message_bytes(message)
+        pk_b = _check_raw_pk(public_key)
+        msg_b = _check_message_bytes(message)
         if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
             return False
+        sig_b = bytes(signature)
         mod = self._mod()
+        # pqcrypto.InvalidSignatureError subclasses ValueError; never swallow TypeError / API mismatch.
         try:
-            mod.verify(bytes(public_key), bytes(message), bytes(signature), b"")
+            mod.verify(pk_b, msg_b, sig_b, b"")
             return True
-        except (ValueError, TypeError):
+        except ValueError:
             return False
 
 
 class PyCryptodomeBackend:
-    """Fallback FIPS 205 backend via `pycryptodome>=4.7.0` (`Crypto.Signature.slhdsa`)."""
+    """Fallback FIPS 205 backend via `pycryptodome>=4.6.0` (`Crypto.Signature.slhdsa`)."""
 
     name = "pycryptodome"
     algorithm = PQC_ALG_SLH_DSA_SHA2_128S
+
+    def __init__(self, *, threads: int = 1) -> None:
+        if isinstance(threads, bool) or not isinstance(threads, int):
+            raise TypeError(f"threads must be an int, got {type(threads).__name__}")
+        if threads < 0:
+            raise ValueError(f"threads must be >= 0, got {threads}")
+        self._threads = threads
 
     @staticmethod
     def _mods():
@@ -116,35 +125,43 @@ class PyCryptodomeBackend:
 
     def keygen(self) -> Tuple[bytes, bytes]:
         SLHDSA, _ = self._mods()
-        sk_obj = SLHDSA.generate(param_set=SLHDSA.ParamSet.SLH_DSA_SHA2_128s)
-        pk_obj = sk_obj.public_key()
-        pk_raw = bytes(pk_obj.export_key(format="raw"))
-        sk_raw = bytes(sk_obj.export_key(format="raw"))
+        sk_obj = SLHDSA.generate(param_set=SLHDSA.SLH_DSA_SHA2_128s, threads=self._threads)
+        pk_raw = bytes(sk_obj.pk)
+        sk_raw = bytes(sk_obj.sk)
         if len(pk_raw) != PQC_PUBKEY_BYTES or len(sk_raw) != PQC_PRIVKEY_BYTES:
             raise ValueError("pycryptodome returned unexpected SLH-DSA-SHA2-128s key lengths")
+        if sk_raw[PQC_PUBKEY_BYTES:] != pk_raw:
+            raise ValueError("pycryptodome returned inconsistent SLH-DSA-SHA2-128s pk/sk bytes")
         return pk_raw, sk_raw
 
     def sign(self, secret_key: bytes, message: bytes) -> bytes:
-        _check_raw_sk(secret_key)
-        _check_message_bytes(message)
+        sk = _check_raw_sk(secret_key)
+        msg = _check_message_bytes(message)
         SLHDSA, slhdsa = self._mods()
-        sk_obj = SLHDSA.import_key(bytes(secret_key), param_set=SLHDSA.ParamSet.SLH_DSA_SHA2_128s)
-        sig = bytes(slhdsa.new(sk_obj, context=b"").sign(bytes(message)))
+        sk_obj = SLHDSA.construct(
+            param_set=SLHDSA.SLH_DSA_SHA2_128s,
+            sk=sk,
+            threads=self._threads,
+        )
+        sig = bytes(slhdsa.new(sk_obj, context=b"", threads=self._threads).sign(msg))
         if len(sig) != PQC_SIG_BYTES:
             raise ValueError(f"pycryptodome returned {len(sig)} signature bytes, expected {PQC_SIG_BYTES}")
         return sig
 
     def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
-        _check_raw_pk(public_key)
-        _check_message_bytes(message)
+        pk = _check_raw_pk(public_key)
+        msg = _check_message_bytes(message)
         if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
             return False
+        sig = bytes(signature)
         SLHDSA, slhdsa = self._mods()
+        pk_obj = SLHDSA.construct(param_set=SLHDSA.SLH_DSA_SHA2_128s, pk=pk)
+        verifier = slhdsa.new(pk_obj, context=b"")
+        # Catch ONLY ValueError around signature verification; API/type errors must fail loudly.
         try:
-            pk_obj = SLHDSA.import_key(bytes(public_key), param_set=SLHDSA.ParamSet.SLH_DSA_SHA2_128s)
-            slhdsa.new(pk_obj, context=b"").verify(bytes(message), bytes(signature))
+            verifier.verify(msg, sig)
             return True
-        except (ValueError, TypeError):
+        except ValueError:
             return False
 
 
@@ -182,9 +199,15 @@ def _probe_pqcrypto() -> Optional[PqcBackend]:
 
 def _probe_pycryptodome() -> Optional[PqcBackend]:
     try:
-        from Crypto.PublicKey import SLHDSA  # noqa: F401
-        from Crypto.Signature import slhdsa  # noqa: F401
-        if not hasattr(SLHDSA, "ParamSet") or not hasattr(SLHDSA.ParamSet, "SLH_DSA_SHA2_128s"):
+        from Crypto.PublicKey import SLHDSA
+        from Crypto.Signature import slhdsa
+
+        if (
+            not hasattr(SLHDSA, "SLH_DSA_SHA2_128s")
+            or not callable(getattr(SLHDSA, "generate", None))
+            or not callable(getattr(SLHDSA, "construct", None))
+            or not callable(getattr(slhdsa, "new", None))
+        ):
             return None
         return PyCryptodomeBackend()
     except ImportError:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veritas-lite"
-version = "1.2.1"
+version = "1.2.2"
 description = "Headless cryptographic provenance, anti-branching agent flight recorder, and fail-closed integrity verification."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -34,6 +34,7 @@ dependencies = ["embit>=0.6.0"]
 [project.optional-dependencies]
 ots = ["opentimestamps>=0.4.5"]
 pqc = ["pqcrypto>=1.0.0"]
+pqc-pycryptodome = ["pycryptodome>=4.6.0"]
 # robot_mesh uses only stdlib + core TCB today; extra reserved for optional hardware-signer/transport adapters.
 robot = []
 dev = ["pytest>=7.0"]

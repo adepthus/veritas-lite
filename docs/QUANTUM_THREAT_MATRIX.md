@@ -43,7 +43,7 @@
 - Verifiers preserve 100% backward compatibility with `veritas/bundle-sig/v1` under default policy (`require_pqc=False`).
 - Under `--require-pqc` (`require_pqc=True`), any unsigned or `v1` bundle/attestation fails closed with `PQC_REQUIRED_DOWNGRADE_REJECTED`.
 - Verifying any `v2` bundle or `v2` attestation when no `[pqc]` backend is installed fails closed with `PQC_BACKEND_UNAVAILABLE` — verifiers NEVER silently fall back to `BIP-340` alone.
-- Base `pip install veritas-lite` keeps `embit` as the **sole** runtime dependency; `[pqc]` (`pqcrypto>=1.0.0`, Apache-2.0; optional `pycryptodome>=4.7.0` fallback) is loaded lazily only on `v2` / explicit PQC calls behind the provider-neutral `PqcBackend` protocol (allowing zero-byte-change migration to OpenSSL 3.5+ or Rust `crates/veritas_core`).
+- Base `pip install veritas-lite` keeps `embit` as the **sole** runtime dependency; `[pqc]` (`pqcrypto>=1.0.0`, Apache-2.0) and `[pqc-pycryptodome]` (`pycryptodome>=4.6.0`, minimum version with FIPS 205 `Crypto.PublicKey.SLHDSA` / `Crypto.Signature.slhdsa`) are loaded lazily only on `v2` / explicit PQC calls behind the provider-neutral `PqcBackend` protocol (allowing zero-byte-change migration to OpenSSL 3.5+ or Rust `crates/veritas_core`). Both backends operate in pure FIPS 205 mode (`ctx = b""`) over identical raw wire bytes (`32 B` public key, `64 B` secret key, `7,856 B` signature), with live bidirectional wire interoperability enforced in CI.
 
 ---
 

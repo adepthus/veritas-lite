@@ -26,6 +26,13 @@ from veritas_lite.pqc_core import (
     validate_pqc_pubkey_hex,
     validate_pqc_sig_b64,
 )
+from veritas_lite.stream import (
+    ERR_EQUIVOCATION_SAME_SEQ,
+    VeritasStream,
+    detect_equivocation,
+    verify_equivocation_proof,
+    verify_stream,
+)
 from veritas_lite.veritas_ai_bundle import build_ai_bundle, compute_bundle_digest
 from veritas_lite.veritas_ai_verify import verify_bundle_dict
 from veritas_lite.veritas_check import check_document
@@ -44,6 +51,32 @@ def _require_backend_or_skip() -> pqc_core.PqcBackend:
             pytest.fail("VERITAS_REQUIRE_PQC_TESTS=1 is set but no PQC backend is installed")
         pytest.skip("Optional [pqc] backend (pqcrypto / pycryptodome) not installed")
     return backend
+
+
+def _require_pycryptodome_backend_or_skip() -> pqc_core.PyCryptodomeBackend:
+    backend = pqc_core.get_pqc_backend(preferred="pycryptodome")
+    if backend is None:
+        if os.environ.get("VERITAS_REQUIRE_PYCRYPTODOME_TESTS") == "1":
+            pytest.fail(
+                "VERITAS_REQUIRE_PYCRYPTODOME_TESTS=1 is set but pycryptodome>=4.6.0 SLH-DSA backend is unavailable"
+            )
+        pytest.skip("Optional [pqc-pycryptodome] backend (pycryptodome>=4.6.0) not installed")
+    assert isinstance(backend, pqc_core.PyCryptodomeBackend)
+    return backend
+
+
+def _require_both_pqc_backends_or_skip() -> tuple[pqc_core.PqcBackend, pqc_core.PyCryptodomeBackend]:
+    pq_backend = pqc_core.get_pqc_backend(preferred="pqcrypto")
+    cd_backend = pqc_core.get_pqc_backend(preferred="pycryptodome")
+    if pq_backend is None or cd_backend is None:
+        if os.environ.get("VERITAS_REQUIRE_PQC_INTEROP_TESTS") == "1":
+            pytest.fail(
+                "VERITAS_REQUIRE_PQC_INTEROP_TESTS=1 is set but both pqcrypto and pycryptodome>=4.6.0 are required "
+                f"(pqcrypto={pq_backend is not None}, pycryptodome={cd_backend is not None})"
+            )
+        pytest.skip("Both pqcrypto and pycryptodome>=4.6.0 are required for cross-backend interoperability tests")
+    assert isinstance(cd_backend, pqc_core.PyCryptodomeBackend)
+    return pq_backend, cd_backend
 
 
 # ─── 1. Strict Input Validation (Fail-Closed BEFORE Calling Backend) ─────────
@@ -312,3 +345,220 @@ def test_strict_encoding_and_cli_require_pqc(tmp_path):
     bad_ws["signatures"]["pqc_sig"] = bad_ws["signatures"]["pqc_sig"] + "\n"
     errs_w, _ = verify_bundle_dict(bad_ws, require_pqc=True)
     assert any("whitespace" in e for e in errs_w)
+
+
+# ─── 7. Live PyCryptodome>=4.6.0 FIPS 205 Backend & Cross-Backend Interop ────
+def test_pycryptodome_nist_fips205_kat_vector():
+    backend = _require_pycryptodome_backend_or_skip()
+    kat = _load_vec("nist_fips205_kat.json")
+    assert kat["parameterSet"] == "SLH-DSA-SHA2-128s"
+    assert kat["signatureInterface"] == "external"
+    assert kat["preHash"] == "pure"
+    assert kat["context"] == ""
+
+    pk = bytes.fromhex(kat["pk"])
+    msg = bytes.fromhex(kat["message"])
+    sig = bytes.fromhex(kat["signature"])
+
+    assert backend.verify(pk, msg, sig) is True
+    bad_msg = bytes([msg[0] ^ 0x01]) + msg[1:]
+    bad_sig = bytes([sig[0] ^ 0x01]) + sig[1:]
+    assert backend.verify(pk, bad_msg, sig) is False
+    assert backend.verify(pk, msg, bad_sig) is False
+
+
+def test_pycryptodome_keygen_roundtrip_and_corrupted_sk_fail_closed():
+    backend = _require_pycryptodome_backend_or_skip()
+
+    for bad_threads in (True, False, "1", 1.5):
+        with pytest.raises(TypeError):
+            pqc_core.PyCryptodomeBackend(threads=bad_threads)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        pqc_core.PyCryptodomeBackend(threads=-1)
+
+    pk, sk = backend.keygen()
+    assert len(pk) == pqc_core.PQC_PUBKEY_BYTES
+    assert len(sk) == pqc_core.PQC_PRIVKEY_BYTES
+    assert sk[pqc_core.PQC_PUBKEY_BYTES :] == pk
+
+    msg = b"veritas-lite-pycryptodome-roundtrip-msg"
+    sig = backend.sign(sk, msg)
+    assert len(sig) == PQC_SIG_BYTES
+    assert backend.verify(pk, msg, sig) is True
+    assert backend.verify(pk, b"veritas-lite-pycryptodome-roundtrip-msG", sig) is False
+    assert backend.verify(pk, msg, bytes([sig[0] ^ 0x01]) + sig[1:]) is False
+
+    # Corrupt 1 bit of PK.root (last 16 bytes of 64-byte FIPS 205 SK) -> fail closed with ValueError.
+    corrupted_sk = sk[:-1] + bytes([sk[-1] ^ 0x01])
+    with pytest.raises(ValueError):
+        backend.sign(corrupted_sk, msg)
+
+
+def test_pycryptodome_all_pqc_vectors_and_stream_v2_equivocation(monkeypatch, tmp_path):
+    backend = _require_pycryptodome_backend_or_skip()
+    monkeypatch.setattr(pqc_core, "get_pqc_backend", lambda preferred=None: backend)
+
+    valid_v2 = _load_vec("valid_v2.json")
+    content_file = tmp_path / "payload.txt"
+    content_file.write_bytes(valid_v2["content_utf8"].encode("utf-8"))
+
+    for req_pqc in (False, True):
+        errs, notes = verify_bundle_dict(
+            valid_v2,
+            content_path=str(content_file),
+            require_signature=True,
+            require_envelope_signature=True,
+            require_canonical_mass=True,
+            require_pqc=req_pqc,
+        )
+        assert errs == [], f"valid_v2 failed via PyCryptodomeBackend (require_pqc={req_pqc}): {errs}"
+        assert any(BUNDLE_SIG_SCHEME_V2 in n for n in notes)
+        assert check_document(valid_v2, require_pqc=req_pqc) == (True, None)
+
+    forged_bip = _load_vec("forged_bip340_v2.json")
+    errs_bip, _ = verify_bundle_dict(forged_bip, require_signature=True, require_pqc=True)
+    assert any("BIP-340" in e and "INVALID" in e for e in errs_bip)
+    assert check_document(forged_bip, require_pqc=True) == (False, "SIGNATURE")
+
+    forged_pqc = _load_vec("forged_slhdsa_v2.json")
+    errs_pqc, _ = verify_bundle_dict(forged_pqc, require_signature=True, require_pqc=True)
+    assert any("SLH-DSA" in e and "INVALID" in e for e in errs_pqc)
+    assert check_document(forged_pqc, require_pqc=True) == (False, "SIGNATURE")
+
+    self_pqc = _load_vec("self_certified_pqc_only_v2.json")
+    errs_sc, _ = verify_bundle_dict(self_pqc, require_signature=True, require_pqc=True)
+    assert any("Anti-Self-Certification" in e for e in errs_sc)
+    assert check_document(self_pqc, require_pqc=True) == (False, "SELF_CERTIFIED")
+
+    transplanted = _load_vec("transplanted_pqc_v2.json")
+    errs_tr, _ = verify_bundle_dict(transplanted, require_signature=True, require_pqc=True)
+    assert any("mismatch" in e or "INVALID" in e for e in errs_tr)
+    assert check_document(transplanted, require_pqc=True) == (False, "SIGNATURE")
+
+    v1_doc = _load_vec("downgrade_v1.json")
+    assert verify_bundle_dict(v1_doc, require_signature=True, require_pqc=False)[0] == []
+    assert check_document(v1_doc, require_pqc=False) == (True, None)
+    errs_v1_down, _ = verify_bundle_dict(v1_doc, require_signature=True, require_pqc=True)
+    assert any(PQC_REQUIRED_DOWNGRADE_REJECTED in e for e in errs_v1_down)
+    assert check_document(v1_doc, require_pqc=True) == (False, PQC_REQUIRED_DOWNGRADE_REJECTED)
+
+    # VERITAS-STREAM-V1 v2 checkpoint + EQUIVOCATION_PROOF strictly through PyCryptodomeBackend.
+    sk_bip = bytes.fromhex("44" * 32)
+    kp = generate_pqc_keypair()
+    assert kp["backend"] == "pycryptodome"
+    sk_pqc = bytes.fromhex(kp["pqc_privkey_hex"])
+
+    s_v2 = VeritasStream("pycryptodome-stream", privkey=sk_bip, pqc_privkey=sk_pqc, checkpoint_interval=1)
+    s_v2.append(b"chunk-0")
+    s_v2.close()
+    doc_v2 = s_v2.to_dict()
+    assert verify_stream(doc_v2, require_eos=True, require_pqc=True) == (True, [])
+
+    sk_bip_alt = bytes.fromhex("55" * 32)
+    s_alt = VeritasStream("pycryptodome-stream", privkey=sk_bip_alt, pqc_privkey=sk_pqc, checkpoint_interval=10)
+    s_alt.append(b"chunk-0-FORKED")
+    cp_alt = s_alt.checkpoint(is_eos=False)
+    eq_proof = detect_equivocation(doc_v2["checkpoints"][0], cp_alt, require_pqc=True)
+    assert eq_proof is not None and eq_proof["violation"] == ERR_EQUIVOCATION_SAME_SEQ
+    assert verify_equivocation_proof(eq_proof, require_pqc=True) == (True, [])
+
+
+def test_pqc_backends_propagate_type_error_loudly(monkeypatch):
+    pk = b"\x11" * pqc_core.PQC_PUBKEY_BYTES
+    msg = b"type-error-propagation"
+    sig = b"\x22" * PQC_SIG_BYTES
+
+    class _BadConstructSLHDSA:
+        SLH_DSA_SHA2_128s = object()
+
+        @staticmethod
+        def construct(**_kwargs):
+            raise TypeError("simulated SLHDSA.construct API mismatch")
+
+    class _DummySlhdsa:
+        @staticmethod
+        def new(_key_obj, **_kwargs):
+            raise AssertionError("slhdsa.new must not be called when construct fails")
+
+    cd_backend = pqc_core.PyCryptodomeBackend()
+    monkeypatch.setattr(cd_backend, "_mods", lambda: (_BadConstructSLHDSA, _DummySlhdsa))
+    with pytest.raises(TypeError, match="construct API mismatch"):
+        cd_backend.verify(pk, msg, sig)
+
+    class _GoodSLHDSA:
+        SLH_DSA_SHA2_128s = object()
+
+        @staticmethod
+        def construct(**_kwargs):
+            return object()
+
+    class _BadVerifySlhdsa:
+        @staticmethod
+        def new(_key_obj, **_kwargs):
+            class _Verifier:
+                def verify(self, _m, _s):
+                    raise TypeError("simulated verifier.verify API mismatch")
+
+            return _Verifier()
+
+    monkeypatch.setattr(cd_backend, "_mods", lambda: (_GoodSLHDSA, _BadVerifySlhdsa))
+    with pytest.raises(TypeError, match="verifier.verify API mismatch"):
+        cd_backend.verify(pk, msg, sig)
+
+    class _InvalidSigSlhdsa:
+        @staticmethod
+        def new(_key_obj, **_kwargs):
+            class _Verifier:
+                def verify(self, _m, _s):
+                    raise ValueError("invalid signature")
+
+            return _Verifier()
+
+    monkeypatch.setattr(cd_backend, "_mods", lambda: (_GoodSLHDSA, _InvalidSigSlhdsa))
+    assert cd_backend.verify(pk, msg, sig) is False
+
+    pq_backend = pqc_core.PqCryptoBackend()
+
+    class _BadPqMod:
+        @staticmethod
+        def verify(_pk, _m, _s, _ctx):
+            raise TypeError("simulated pqcrypto API mismatch")
+
+    monkeypatch.setattr(pq_backend, "_mod", lambda: _BadPqMod)
+    with pytest.raises(TypeError, match="pqcrypto API mismatch"):
+        pq_backend.verify(pk, msg, sig)
+
+    class _InvalidPqMod:
+        @staticmethod
+        def verify(_pk, _m, _s, _ctx):
+            raise ValueError("invalid signature")
+
+    monkeypatch.setattr(pq_backend, "_mod", lambda: _InvalidPqMod)
+    assert pq_backend.verify(pk, msg, sig) is False
+
+
+def test_cross_backend_wire_interoperability_pqcrypto_and_pycryptodome():
+    pq_backend, cd_backend = _require_both_pqc_backends_or_skip()
+
+    msg_a = b"veritas-lite-cross-backend-wire-interop-A"
+    msg_b = b"veritas-lite-cross-backend-wire-interop-B"
+
+    # 1. Key generated by pqcrypto -> signed by both -> verified by opposite backend byte-for-byte.
+    pq_pk, pq_sk = pq_backend.keygen()
+    sig_pq_on_pq = pq_backend.sign(pq_sk, msg_a)
+    sig_cd_on_pq = cd_backend.sign(pq_sk, msg_b)
+
+    assert cd_backend.verify(pq_pk, msg_a, sig_pq_on_pq) is True
+    assert cd_backend.verify(pq_pk, msg_a, bytes([sig_pq_on_pq[0] ^ 0x01]) + sig_pq_on_pq[1:]) is False
+    assert pq_backend.verify(pq_pk, msg_b, sig_cd_on_pq) is True
+    assert pq_backend.verify(pq_pk, msg_b, bytes([sig_cd_on_pq[0] ^ 0x01]) + sig_cd_on_pq[1:]) is False
+
+    # 2. Key generated by pycryptodome -> signed by both -> verified by opposite backend byte-for-byte.
+    cd_pk, cd_sk = cd_backend.keygen()
+    sig_cd_on_cd = cd_backend.sign(cd_sk, msg_a)
+    sig_pq_on_cd = pq_backend.sign(cd_sk, msg_b)
+
+    assert pq_backend.verify(cd_pk, msg_a, sig_cd_on_cd) is True
+    assert pq_backend.verify(cd_pk, msg_a, bytes([sig_cd_on_cd[0] ^ 0x01]) + sig_cd_on_cd[1:]) is False
+    assert cd_backend.verify(cd_pk, msg_b, sig_pq_on_cd) is True
+    assert cd_backend.verify(cd_pk, msg_b, bytes([sig_pq_on_cd[0] ^ 0x01]) + sig_pq_on_cd[1:]) is False

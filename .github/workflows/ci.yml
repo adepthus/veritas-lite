@@ -73,3 +73,61 @@ jobs:
         env:
           VERITAS_REQUIRE_PQC_TESTS: "1"
         run: python -m pytest -v
+
+  test-pqc-pycryptodome:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install veritas-lite with dev and pycryptodome PQC fallback (without pqcrypto)
+        run: python -m pip install -e ".[dev,pqc-pycryptodome]"
+
+      - name: Assert pqcrypto is NOT installed in fallback job
+        run: python -c "import importlib.util; assert importlib.util.find_spec('pqcrypto') is None"
+
+      - name: Run full pytest suite with PyCryptodome FIPS 205 backend active
+        env:
+          VERITAS_REQUIRE_PQC_TESTS: "1"
+          VERITAS_REQUIRE_PYCRYPTODOME_TESTS: "1"
+        run: python -m pytest -v
+
+  test-pqc-interop:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install veritas-lite with both pqcrypto and pycryptodome PQC backends
+        run: python -m pip install -e ".[dev,pqc,pqc-pycryptodome]"
+
+      - name: Run full pytest suite with live cross-backend PQC wire interoperability
+        env:
+          VERITAS_REQUIRE_PQC_TESTS: "1"
+          VERITAS_REQUIRE_PYCRYPTODOME_TESTS: "1"
+          VERITAS_REQUIRE_PQC_INTEROP_TESTS: "1"
+        run: python -m pytest -v
