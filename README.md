@@ -80,6 +80,53 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 
 ---
 
+## Open-Weight LLM Provenance & Pre-Inference Gating
+
+`veritas-lite` works out of the box as a zero-network, offline cryptographic provenance layer for local and on-premise open-weight models (`.safetensors`, `.gguf`, LoRA adapters, `config.json`, `tokenizer.json`, `chat_template`):
+
+- **Streaming Weight & Config Integrity (`veritas_manifest_v1`):** Hashes multi-gigabyte model directories in `1 MiB` streaming chunks into a single canonical `root_sha256` covering weights, tokenizer files, and chat templates.
+- **Post-Quantum Publisher Binding (`veritas_ai_bundle_v1`, `v2`):** Binds the model manifest and model-card claim (`ai_claim`) with a hybrid `BIP-340 + NIST FIPS 205 SLH-DSA-SHA2-128s` signature—verifiable completely offline without trusting a model hub or SaaS gateway.
+- **Anti-Transplant Third-Party Safety Audits (`Anti-Self-Certification`):** Independent evaluators can attach `SETTLED_BY_ORACLE` or `SETTLED_BY_CONSENSUS` attestations cryptographically bound to the exact `bundle_digest` of a specific model release. Modifying a single weight byte or `chat_template` invalidates the audit binding.
+- **Fail-Closed Pre-Inference Gate:** Run manifest + bundle verification at download time and startup (`verify_and_arm`) before loading weights into `vLLM`, `llama.cpp`, or `Ollama`. Fine-tuning and quantization lineage (`base -> LoRA -> GGUF`) can be tracked across steps in `VERITAS-STREAM-V1` or `AnteriorIterationLoop`.
+
+### Minimal Offline Workflow (CLI)
+
+```bash
+# 1. Generate a hybrid BIP-340 + NIST FIPS 205 (SLH-DSA-SHA2-128s) publisher keypair
+#    (requires optional extra: pip install "veritas-lite[pqc]")
+veritas-lite keygen --pqc --out publisher_key.json
+
+# 2. Freeze the model directory (safetensors/GGUF + tokenizer + config) into a manifest
+veritas-lite manifest ./my-open-weight-model -o model_manifest.json --print-root
+
+# 3. Sign a two-layer v2 provenance bundle over the manifest
+veritas-lite bundle \
+  --content model_manifest.json \
+  --out model_bundle.json \
+  --claim "Open-weight release v1.0 (weights + tokenizer + chat_template)" \
+  --privkey-hex "<BIP340_PRIVKEY_HEX>" \
+  --pqc-privkey-hex "<SLH_DSA_PRIVKEY_HEX>"
+
+# 4. Pre-inference fail-closed verification on the deployment host (zero network calls)
+veritas-lite manifest ./my-open-weight-model --check model_manifest.json
+veritas-lite gate \
+  --bundle model_bundle.json \
+  --content model_manifest.json \
+  --require-signature \
+  --require-canonical-mass \
+  --require-pqc
+
+# 5. Optional: generate a human-readable audit receipt
+veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RECEIPT.md
+```
+
+**Scope & Explicit Limits (`dM_verifiability / dM_irreversibility = 0`):**
+- Proves **byte integrity, publisher provenance, and audit-to-weight binding** only.
+- Does **not** detect backdoors or data poisoning trained into the original weights by the publisher, and does **not** guarantee bitwise-identical floating-point outputs across different GPUs or CUDA versions.
+- Intended for download-time and service-startup verification (single-threaded streaming SHA-256 runs at ~1–2 GB/s on SHA-NI hardware), not per-prompt hashing.
+
+---
+
 ## Core Architectural Invariants (`v1.2.2`)
 
 1. **Two-Layer Envelope Binding (`veritas/bundle-sig/v1` + `bundle_digest`)**
