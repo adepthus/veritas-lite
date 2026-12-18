@@ -37,6 +37,7 @@ from .veritas_ai_verify import (
     resolve_identity_pubkey,
     validate_epistemic_mass_section,
     validate_op_return_hex,
+    verify_bundle_key_pins,
 )
 from .veritas_engine import generate_blake2b_seal_id
 
@@ -373,11 +374,19 @@ def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> R
             validate_pqc_sig_b64,
         )
 
+        ident_alg = ident.get("pqc_alg")
+        ident_pqc_pk = ident.get("pqc_pubkey")
+        if ident_alg is None or ident_pqc_pk is None:
+            return "SIGNATURE"
+        if validate_pqc_alg(ident_alg) or validate_pqc_pubkey_hex(ident_pqc_pk)[1]:
+            return "SIGNATURE"
         pqc_alg_err = validate_pqc_alg(sigs.get("pqc_alg"))
-        raw_pqc_pk = sigs.get("pqc_pubkey") if "pqc_pubkey" in sigs else ident.get("pqc_pubkey")
+        raw_pqc_pk = sigs.get("pqc_pubkey") if "pqc_pubkey" in sigs else ident_pqc_pk
         pqc_pk_b, pqc_pk_err = validate_pqc_pubkey_hex(raw_pqc_pk)
         pqc_sig_b, pqc_sig_err = validate_pqc_sig_b64(sigs.get("pqc_sig"))
         if pqc_alg_err or pqc_pk_err or pqc_sig_err or pqc_pk_b is None or pqc_sig_b is None:
+            return "SIGNATURE"
+        if str(sigs.get("pqc_alg")) != str(ident_alg) or str(raw_pqc_pk) != str(ident_pqc_pk):
             return "SIGNATURE"
         try:
             msg_v2 = canonical_bundle_signing_bytes_v2(doc)
@@ -422,16 +431,23 @@ def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> R
     return None if ok else "SIGNATURE"
 
 
-def check_document(doc: Any, *, require_pqc: bool = False) -> Tuple[bool, Optional[str]]:
+def check_document(
+    doc: Any,
+    *,
+    require_pqc: bool = False,
+    expected_pubkey: Optional[str] = None,
+    expected_pqc_pubkey: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
     """Return (True, None) on pass or (False, reason_token) on fail."""
     if not isinstance(doc, dict):
         return False, "SCHEMA"
     if doc.get("identity") is not None and not isinstance(doc.get("identity"), dict):
         return False, "SCHEMA"
+    eff_require_pqc = bool(require_pqc or expected_pqc_pubkey is not None)
     reason = _identify(doc)
     if reason:
         return False, reason
-    reason = _mass(doc, require_pqc=require_pqc)
+    reason = _mass(doc, require_pqc=eff_require_pqc)
     if reason:
         return False, reason
     fields = _seal_block(doc)
@@ -446,42 +462,95 @@ def check_document(doc: Any, *, require_pqc: bool = False) -> Tuple[bool, Option
     reason = _l1(doc)
     if reason:
         return False, reason
-    reason = _signature(doc, fields["sha"], require_pqc=require_pqc)
+    reason = _signature(doc, fields["sha"], require_pqc=eff_require_pqc)
     if reason:
         return False, reason
+    pin_errs = verify_bundle_key_pins(
+        doc,
+        expected_pubkey=expected_pubkey,
+        expected_pqc_pubkey=expected_pqc_pubkey,
+    )
+    if pin_errs:
+        if any("PQC_REQUIRED_DOWNGRADE_REJECTED" in e for e in pin_errs):
+            return False, "PQC_REQUIRED_DOWNGRADE_REJECTED"
+        if any("expected_pubkey must be" in e or "expected_pqc_pubkey invalid" in e for e in pin_errs):
+            return False, "USAGE"
+        return False, "SIGNATURE"
     return True, None
 
 
-def check_file(path: str, *, require_pqc: bool = False) -> Tuple[bool, Optional[str]]:
+def check_file(
+    path: str,
+    *,
+    require_pqc: bool = False,
+    expected_pubkey: Optional[str] = None,
+    expected_pqc_pubkey: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
     if not os.path.isfile(path):
         return False, "USAGE"
     try:
         doc = strict_json_load_file(path)
     except Exception:
         return False, "SCHEMA"
-    return check_document(doc, require_pqc=require_pqc)
+    return check_document(
+        doc,
+        require_pqc=require_pqc,
+        expected_pubkey=expected_pubkey,
+        expected_pqc_pubkey=expected_pqc_pubkey,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
     legacy_pl = False
-    if "--legacy-pl-check" in args:
-        legacy_pl = True
-        args.remove("--legacy-pl-check")
     require_pqc = False
-    if "--require-pqc" in args:
-        require_pqc = True
-        args.remove("--require-pqc")
+    expected_pubkey: Optional[str] = None
+    expected_pqc_pubkey: Optional[str] = None
+    positional: List[str] = []
+
+    i = 0
+    while i < len(raw_args):
+        tok = raw_args[i]
+        if tok == "--legacy-pl-check":
+            legacy_pl = True
+        elif tok == "--require-pqc":
+            require_pqc = True
+        elif tok == "--expected-pubkey":
+            if i + 1 >= len(raw_args):
+                _out(b"FAIL\n")
+                _err("USAGE")
+                return 1
+            i += 1
+            expected_pubkey = raw_args[i]
+        elif tok.startswith("--expected-pubkey="):
+            expected_pubkey = tok.split("=", 1)[1]
+        elif tok == "--expected-pqc-pubkey":
+            if i + 1 >= len(raw_args):
+                _out(b"FAIL\n")
+                _err("USAGE")
+                return 1
+            i += 1
+            expected_pqc_pubkey = raw_args[i]
+        elif tok.startswith("--expected-pqc-pubkey="):
+            expected_pqc_pubkey = tok.split("=", 1)[1]
+        else:
+            positional.append(tok)
+        i += 1
 
     ok_token = b"zgodne\n" if legacy_pl else b"OK\n"
     fail_token = b"niezgodne\n" if legacy_pl else b"FAIL\n"
 
-    if len(args) != 1 or args[0].startswith("-"):
+    if len(positional) != 1 or positional[0].startswith("-"):
         _out(fail_token)
         _err("USAGE")
         return 1
 
-    ok, reason = check_file(args[0], require_pqc=require_pqc)
+    ok, reason = check_file(
+        positional[0],
+        require_pqc=require_pqc,
+        expected_pubkey=expected_pubkey,
+        expected_pqc_pubkey=expected_pqc_pubkey,
+    )
     if ok:
         _out(ok_token)
         return 0

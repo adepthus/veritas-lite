@@ -860,6 +860,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if ok:
             print(f"OK {STREAM_SCHEMA} stream_id={doc['stream_id']} chunks={len(doc['chunks'])}")
+            has_anchors = any(
+                isinstance(cp, Mapping)
+                and (cp.get("anchor_after_block_hash") is not None or cp.get("anchor_before_ots") is not None)
+                for cp in doc.get("checkpoints", [])
+            )
+            if has_anchors:
+                print(" * anchors not cryptographically verified (offline mode — syntactic check only)")
             return 0
         print("FAIL stream verify")
         for e in errs:

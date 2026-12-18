@@ -126,7 +126,13 @@ def export_mission_bundle(
         out_abs = os.path.abspath(out_dir)
         artifacts_dir = os.path.join(out_abs, "artifacts")
         if os.path.exists(artifacts_dir):
-            shutil.rmtree(artifacts_dir)
+            if not os.path.isdir(artifacts_dir):
+                raise ValueError(f"Refusing to overwrite non-directory path: {artifacts_dir}")
+            if os.listdir(artifacts_dir):
+                raise ValueError(
+                    f"Refusing to clear non-empty artifacts directory: {artifacts_dir} "
+                    "(use a fresh output directory)"
+                )
         os.makedirs(artifacts_dir, exist_ok=True)
 
         # 1. Snapshot FleetRoster & FlightRecorder (mandatory)

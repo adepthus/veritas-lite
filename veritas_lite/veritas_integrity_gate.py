@@ -40,6 +40,16 @@ def main(argv=None) -> int:
         action="store_true",
         help="Require hybrid post-quantum veritas/bundle-sig/v2 (reject v1 downgrade)",
     )
+    parser.add_argument(
+        "--expected-pubkey",
+        default=None,
+        help="Pin publisher BIP-340 x-only pubkey (64 hex chars)",
+    )
+    parser.add_argument(
+        "--expected-pqc-pubkey",
+        default=None,
+        help="Pin publisher NIST FIPS 205 SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars; implies v2)",
+    )
     args = parser.parse_args(argv)
 
     bundle = Path(args.bundle)
@@ -62,6 +72,10 @@ def main(argv=None) -> int:
         vargs.append("--require-canonical-mass")
     if args.require_pqc:
         vargs.append("--require-pqc")
+    if args.expected_pubkey is not None:
+        vargs.extend(["--expected-pubkey", args.expected_pubkey])
+    if args.expected_pqc_pubkey is not None:
+        vargs.extend(["--expected-pqc-pubkey", args.expected_pqc_pubkey])
 
     code = verify_main(vargs)
     if code == 0:

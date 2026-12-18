@@ -643,11 +643,6 @@ def verify_bundle_dict(
     notes.extend(em_notes)
 
     sigs_raw = bundle.get("signatures")
-    if isinstance(sigs_raw, dict) and not entries and sigs_raw.get("bundle_digest"):
-        claimed_bd = str(sigs_raw.get("bundle_digest") or "").strip().lower()
-        if b_digest is not None and claimed_bd != b_digest:
-            errs.append(f"signatures.bundle_digest mismatch: claimed={claimed_bd} computed={b_digest}")
-
     for key in _top_level_scalar_mass_keys(bundle):
         errs.append(
             f"{key}: forbidden top-level scalar truth/mass field — use two-component epistemic_mass"
@@ -706,6 +701,22 @@ def verify_bundle_dict(
                 if envelope_msg_v2 is None:
                     errs.append(f"signatures[{idx}]: cannot serialize canonical v2 envelope for signature verification")
                     continue
+                ident_d = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
+                ident_alg = ident_d.get("pqc_alg")
+                ident_pqc_pk = ident_d.get("pqc_pubkey")
+                if ident_alg is None or ident_pqc_pk is None:
+                    errs.append(
+                        f"signatures[{idx}]: {BUNDLE_SIG_SCHEME_V2} requires identity.pqc_alg and identity.pqc_pubkey "
+                        "to be committed inside AUTHOR_COMMITMENT_FIELDS"
+                    )
+                    continue
+                ident_alg_err = validate_pqc_alg(ident_alg)
+                _, ident_pqc_pk_err = validate_pqc_pubkey_hex(ident_pqc_pk)
+                if ident_alg_err or ident_pqc_pk_err:
+                    for sub_err in (ident_alg_err, ident_pqc_pk_err):
+                        if sub_err:
+                            errs.append(f"identity: {sub_err}")
+                    continue
                 alg_err = validate_pqc_alg(e.get("pqc_alg"))
                 pqc_pk_bytes, pqc_pk_err = validate_pqc_pubkey_hex(e.get("pqc_pubkey"))
                 pqc_sig_bytes, pqc_sig_err = validate_pqc_sig_b64(e.get("pqc_sig"))
@@ -713,6 +724,12 @@ def verify_bundle_dict(
                     for sub_err in (alg_err, pqc_pk_err, pqc_sig_err):
                         if sub_err:
                             errs.append(f"signatures[{idx}]: {sub_err}")
+                    continue
+                if str(e.get("pqc_alg")) != str(ident_alg):
+                    errs.append(f"signatures[{idx}]: pqc_alg mismatch with identity")
+                    continue
+                if str(e.get("pqc_pubkey")) != str(ident_pqc_pk):
+                    errs.append(f"signatures[{idx}]: pqc_pubkey mismatch with identity")
                     continue
                 try:
                     ok_bip = verify_schnorr(bytes.fromhex(e["pubkey"]), envelope_msg_v2, bytes.fromhex(e["sig"]))
@@ -800,6 +817,62 @@ def verify_bundle_dict(
     return errs, notes
 
 
+def verify_bundle_key_pins(
+    bundle: Dict[str, Any],
+    *,
+    expected_pubkey: Optional[str] = None,
+    expected_pqc_pubkey: Optional[str] = None,
+) -> List[str]:
+    """Enforce optional publisher key pinning for BIP-340 and/or FIPS 205 SLH-DSA keys."""
+    errs: List[str] = []
+    if expected_pubkey is None and expected_pqc_pubkey is None:
+        return errs
+    if not isinstance(bundle, dict):
+        return ["bundle is not a JSON object"]
+
+    entries = _signature_entries(bundle)
+    ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
+    ident_pub, ident_errs = resolve_identity_pubkey(ident)
+    errs.extend(ident_errs)
+
+    if expected_pubkey is not None:
+        if not isinstance(expected_pubkey, str) or not _HEX64.match(expected_pubkey.strip()):
+            return ["expected_pubkey must be a 64-char hex x-only BIP-340 public key"]
+        exp_pub = expected_pubkey.strip().lower()
+        if not entries:
+            errs.append(f"expected_pubkey pin failed: bundle is unsigned (expected {exp_pub[:16]}...)")
+        else:
+            if ident_pub and ident_pub != exp_pub:
+                errs.append(
+                    f"expected_pubkey mismatch in identity: got={ident_pub[:16]}... expected={exp_pub[:16]}..."
+                )
+            if not any(str(e.get("pubkey") or "").strip().lower() == exp_pub for e in entries):
+                errs.append(f"expected_pubkey mismatch: no signature matches pinned key {exp_pub[:16]}...")
+
+    if expected_pqc_pubkey is not None:
+        from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED, validate_pqc_pubkey_hex
+
+        _, pin_err = validate_pqc_pubkey_hex(expected_pqc_pubkey)
+        if pin_err:
+            return [f"expected_pqc_pubkey invalid: {pin_err}"]
+        v2_entries = [e for e in entries if (e.get("scheme") or "") == BUNDLE_SIG_SCHEME_V2]
+        if not v2_entries:
+            errs.append(
+                f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: expected_pqc_pubkey pin requires {BUNDLE_SIG_SCHEME_V2}"
+            )
+        else:
+            ident_pqc = ident.get("pqc_pubkey")
+            if ident_pqc is None or str(ident_pqc) != expected_pqc_pubkey:
+                errs.append(
+                    f"expected_pqc_pubkey mismatch in identity (expected {expected_pqc_pubkey[:16]}...)"
+                )
+            if not any(str(e.get("pqc_pubkey") or "") == expected_pqc_pubkey for e in v2_entries):
+                errs.append(
+                    f"expected_pqc_pubkey mismatch: no v2 signature matches pinned key {expected_pqc_pubkey[:16]}..."
+                )
+    return errs
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="Fail-closed verifier for veritas_ai_bundle_v1 (hashes, seal_id, Schnorr, M_E)."
@@ -818,6 +891,16 @@ def main(argv=None) -> int:
         action="store_true",
         help="Require hybrid post-quantum veritas/bundle-sig/v2 (BIP-340 + SLH-DSA-SHA2-128s); reject v1 downgrade",
     )
+    p.add_argument(
+        "--expected-pubkey",
+        default=None,
+        help="Pin publisher BIP-340 x-only pubkey (64 hex chars)",
+    )
+    p.add_argument(
+        "--expected-pqc-pubkey",
+        default=None,
+        help="Pin publisher NIST FIPS 205 SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars; implies v2)",
+    )
     args = p.parse_args(argv)
 
     try:
@@ -827,13 +910,22 @@ def main(argv=None) -> int:
         print(" -", f"cannot load bundle JSON: {exc}")
         return 1
 
+    eff_require_pqc = bool(args.require_pqc or args.expected_pqc_pubkey is not None)
+    eff_require_sig = bool(args.require_signature or args.expected_pubkey is not None)
     errs, notes = verify_bundle_dict(
         bundle,
         args.content,
-        require_signature=args.require_signature,
+        require_signature=eff_require_sig,
         require_canonical_mass=args.require_canonical_mass,
         require_envelope_signature=args.require_envelope_signature,
-        require_pqc=args.require_pqc,
+        require_pqc=eff_require_pqc,
+    )
+    errs.extend(
+        verify_bundle_key_pins(
+            bundle,
+            expected_pubkey=args.expected_pubkey,
+            expected_pqc_pubkey=args.expected_pqc_pubkey,
+        )
     )
     em_status = classify_epistemic_mass(bundle)
     if errs:

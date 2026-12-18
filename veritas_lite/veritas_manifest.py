@@ -108,7 +108,9 @@ def iter_manifest_files(
 
 
 def rel_posix(root: str, path: str) -> str:
-    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root)).replace("\\", "/")
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+    if os.sep == "\\":
+        rel = rel.replace("\\", "/")
     if rel.startswith("./"):
         rel = rel[2:]
     return _validate_rel_path(rel)
@@ -177,6 +179,17 @@ def load_manifest(path: str) -> Dict:
                 raise ValueError("Manifest file entry must be a dict with 'path' and 'sha256'")
             _validate_rel_path(item["path"])
             _validate_digest_field(item["sha256"])
+        if "file_count" in data and data["file_count"] is not None:
+            if type(data["file_count"]) is not int or data["file_count"] != len(files):
+                raise ValueError(
+                    f"Manifest file_count mismatch: file_count={data['file_count']!r} len(files)={len(files)}"
+                )
+        if "root_sha256" in data and data["root_sha256"] is not None:
+            recomputed = root_sha256(files)
+            if str(data["root_sha256"]).lower() != recomputed:
+                raise ValueError(
+                    f"Manifest root_sha256 mismatch: stored={data['root_sha256']} recomputed={recomputed}"
+                )
     return data
 
 

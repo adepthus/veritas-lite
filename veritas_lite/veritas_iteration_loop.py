@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -192,16 +193,15 @@ def canonical_seal_bytes(
     ).encode("utf-8")
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _hex64(value: object, field: str) -> str:
     if not isinstance(value, str):
         raise IterationLoopError(f"{field} must be a 64-char hex string")
     text = value.strip().lower()
-    if len(text) != 64:
+    if not _HEX64_RE.fullmatch(text):
         raise IterationLoopError(f"{field} must be a 64-char hex string")
-    try:
-        int(text, 16)
-    except ValueError as exc:
-        raise IterationLoopError(f"{field} must be a 64-char hex string") from exc
     return text
 
 

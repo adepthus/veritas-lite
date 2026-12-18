@@ -1,0 +1,42 @@
+# Copy-paste GitHub Actions workflow: fail-closed offline gate for datasets or open-weight models
+# Copy to `.github/workflows/veritas-artifact-gate.yml` in your repository.
+name: Veritas Artifact & Model Gate
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-artifact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install veritas-lite (add [pqc] for hybrid FIPS 205 v2)
+        run: python -m pip install "veritas-lite[pqc]>=1.2.2,<2.0.0"
+
+      - name: Verify directory manifest and pinned publisher bundle (offline)
+        env:
+          ARTIFACT_DIR: ./my-open-weight-model
+          MANIFEST_PATH: ./model_manifest.json
+          BUNDLE_PATH: ./model_bundle.json
+          # Replace with your publisher's pinned public keys (64-hex each)
+          EXPECTED_BIP340_PUBKEY: "<64_HEX_BIP340_XONLY_PUBKEY>"
+          EXPECTED_PQC_PUBKEY: "<64_LOWER_HEX_SLH_DSA_SHA2_128S_PUBKEY>"
+        run: |
+          veritas-lite manifest "$ARTIFACT_DIR" --check "$MANIFEST_PATH"
+          veritas-lite gate \
+            --bundle "$BUNDLE_PATH" \
+            --content "$MANIFEST_PATH" \
+            --require-signature \
+            --require-canonical-mass \
+            --require-pqc \
+            --expected-pubkey "$EXPECTED_BIP340_PUBKEY" \
+            --expected-pqc-pubkey "$EXPECTED_PQC_PUBKEY"

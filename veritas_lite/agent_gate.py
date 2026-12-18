@@ -241,6 +241,13 @@ class VeritasToolGate:
             "SELECT id FROM orders LIMIT 5",
             _veritas_hypothesis="Fetch 5 recent order IDs for summary",
         )
+
+    Concurrency note:
+        ``self._lock`` guards ``precommit`` and ``record_outcome`` separately
+        so slow tool calls never deadlock. Under concurrent execution, JSONL
+        entries may interleave as ``[PRE:A], [PRE:B], [POST:B], [POST:A]``;
+        each ``POST`` entry remains causally linked to its ``PRE`` step via
+        ``input_sha256 = pre_step.rolling_hash``.
     """
 
     def __init__(

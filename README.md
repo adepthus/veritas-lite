@@ -114,7 +114,9 @@ veritas-lite gate \
   --content model_manifest.json \
   --require-signature \
   --require-canonical-mass \
-  --require-pqc
+  --require-pqc \
+  --expected-pubkey "<64_HEX_BIP340_PUBKEY>" \
+  --expected-pqc-pubkey "<64_LOWER_HEX_SLH_DSA_PUBKEY>"
 
 # 5. Optional: generate a human-readable audit receipt
 veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RECEIPT.md
@@ -180,10 +182,10 @@ veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RE
 | `veritas-lite verify-chain` | Fail-closed audit of an Agent Flight Recorder JSONL chain (detects 1-byte tamper, rollback, skipped step, self-certification) |
 | `veritas-lite manifest` | Freeze or verify a directory tree into deterministic `veritas_manifest_v1` (`root_sha256`) |
 | `veritas-lite bundle` | Build a `veritas_ai_bundle_v1` JSON with two-component `epistemic_mass` and optional BIP-340 (`--privkey-hex`) or hybrid v2 (`--pqc-privkey-hex`) signature |
-| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, canonical `M_E`, and optional `--require-pqc` |
-| `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--require-pqc`; `--legacy-pl-check` for archived Polish scripts) |
+| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, canonical `M_E`, `--require-pqc`, and `--expected-pubkey` / `--expected-pqc-pubkey` |
+| `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--require-pqc`; `--expected-pubkey` / `--expected-pqc-pubkey`; `--legacy-pl-check` for archived Polish scripts) |
 | `veritas-lite receipt` | Generate a one-page Markdown Human Receipt for auditors |
-| `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes; optional `--require-pqc`) |
+| `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes; `--require-pqc`; `--expected-pubkey` / `--expected-pqc-pubkey`) |
 | `veritas-lite batch` | Batch verified flight-recorder steps, bundles, or SHA-256 digests into one RFC 6962 `veritas_epoch_batch_v1` Merkle epoch (optional `--require-pqc`) |
 | `veritas-lite verify-batch` | Fail-closed verification of a `veritas_epoch_batch_v1` JSON file (and optional `--leaf` inclusion check) |
 | `veritas-lite op-return` | Build canonical Bitcoin Mainnet `OP_RETURN` scriptPubKey (`<= 80 B` payload or `--epoch-root <64hex>` for `37 B` `VRT1` epoch script) |
@@ -193,6 +195,8 @@ veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RE
 
 ## Documentation & Verification
 
+- **Copy-Paste CI Gate Workflow:** [examples/github-action-artifact-gate.yml](examples/github-action-artifact-gate.yml)
+- **Copy-Paste MCP / LangGraph Gate Demo:** [examples/mcp_tool_gate_demo.py](examples/mcp_tool_gate_demo.py)
 - **Specification (CC-BY-4.0):** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
 - **Quantum Threat Matrix & Hybrid `v2`:** [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md)
 - **Verifiable Streaming & Equivocation Proofs:** [docs/STREAMING_V1.md](docs/STREAMING_V1.md)
