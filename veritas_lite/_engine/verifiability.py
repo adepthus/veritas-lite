@@ -5,17 +5,17 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from .attestation import (
+    _build_attestation_challenge_msg,
+    _build_attestation_settlement_msg,
+    _partition_independent_pubkeys,
     _verify_independent_sigs,
-    canonical_challenge_message,
-    canonical_settlement_message,
 )
 from .constants import (
     ALLOWED_CONSENSUS_MECHANISMS,
     ALLOWED_ORACLE_MECHANISMS,
-    CHALLENGE_ATTESTATION_SCHEME,
+    MAX_COUNTER_SEAL_ID_LEN,
     MIN_CONSENSUS_WINDOW_BLOCKS,
     MIN_QUORUM_INDEPENDENT_SIGNERS,
-    SETTLEMENT_ATTESTATION_SCHEME,
     UNVERIFIED_CONTENT_NOTICE,
     VALID_VERIFIABILITY_STATES,
     VerifiabilityState,
@@ -26,32 +26,6 @@ from .constants import (
     _is_hex64_ref,
     external_trust_notice,
 )
-
-
-def _partition_independent_pubkeys(
-    raw_pks: Sequence[Any],
-    *,
-    field_name: str,
-    state: str,
-    claimant_pks: Set[str],
-    errs: List[str],
-) -> Tuple[List[str], bool]:
-    """Validate 64-hex pubkeys and enforce Anti-Self-Certification against claimant_pks."""
-    valid_pks: List[str] = []
-    for pk in raw_pks:
-        if not _is_hex64(pk):
-            errs.append(f"epistemic_mass.m_verifiability: invalid {field_name} entry ({pk!r}); expected 64-hex")
-        else:
-            valid_pks.append(str(pk).strip().lower())
-    unique_all = list(dict.fromkeys(valid_pks))
-    self_certified_pks = [pk for pk in unique_all if pk in claimant_pks]
-    independent = [pk for pk in unique_all if pk not in claimant_pks]
-    if self_certified_pks:
-        errs.append(
-            f"epistemic_mass.m_verifiability: Anti-Self-Certification violation — "
-            f"claimant pubkey cannot appear in {field_name} for {state}"
-        )
-    return independent, bool(self_certified_pks)
 
 
 # ─── Evidence Validation & Anti-Self-Certification ────────────────────
@@ -110,9 +84,9 @@ def validate_verifiability_evidence(
         else:
             scheme_val = raw_scheme.strip()
             allowed_schemes = (
-                {CHALLENGE_ATTESTATION_SCHEME, "veritas/challenge/v2"}
+                {"veritas/challenge/v1", "veritas/challenge/v2"}
                 if state == VerifiabilityState.CHALLENGED.value
-                else {SETTLEMENT_ATTESTATION_SCHEME, "veritas/settle/v2"}
+                else {"veritas/settle/v1", "veritas/settle/v2"}
             )
             if scheme_val not in allowed_schemes:
                 errs.append(
@@ -128,24 +102,28 @@ def validate_verifiability_evidence(
                 f"epistemic_mass.m_verifiability: bundle_digest mismatch "
                 f"(evidence={ev_bd[:16]}... != bundle={eff_target_digest[:16]}...; possible verdict transplant)"
             )
-        if not bundle_claimant_pks and state in (
-            VerifiabilityState.CHALLENGED.value,
-            VerifiabilityState.SETTLED_BY_ORACLE.value,
-            VerifiabilityState.SETTLED_BY_CONSENSUS.value,
-        ):
-            errs.append(
-                "epistemic_mass.m_verifiability: Anti-Self-Certification violation — "
-                "cannot verify verifier/challenger independence without a claimant identity pubkey"
-            )
     else:
         eff_target_digest = str(
             ev.get("bundle_digest") or content_sha256 or ev.get("content_sha256") or ""
         ).strip().lower()
 
+    if not bundle_claimant_pks and state in (
+        VerifiabilityState.CHALLENGED.value,
+        VerifiabilityState.SETTLED_BY_ORACLE.value,
+        VerifiabilityState.SETTLED_BY_CONSENSUS.value,
+    ):
+        errs.append(
+            "epistemic_mass.m_verifiability: Anti-Self-Certification violation — "
+            "cannot verify verifier/challenger independence without a claimant identity pubkey"
+        )
+
     for ref_field in ("evidence_ref", "challenge_txid", "counter_seal_id"):
         raw_ref_val = ev.get(ref_field)
-        if isinstance(raw_ref_val, str) and _has_control_chars(raw_ref_val):
-            errs.append(f"epistemic_mass.m_verifiability: '{ref_field}' must not contain control characters (\\n, \\r, \\x00)")
+        if isinstance(raw_ref_val, str):
+            if _has_control_chars(raw_ref_val):
+                errs.append(f"epistemic_mass.m_verifiability: '{ref_field}' must not contain control characters (\\n, \\r, \\x00)")
+            if len(raw_ref_val.strip()) > MAX_COUNTER_SEAL_ID_LEN:
+                errs.append(f"epistemic_mass.m_verifiability: '{ref_field}' exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
 
     mechanism_raw = ev.get("mechanism")
     evidence_raw = ev.get("evidence_ref")
@@ -204,14 +182,7 @@ def validate_verifiability_evidence(
                 from ..crypto_core import verify_schnorr
 
                 ref = challenge_txid or counter_seal_id
-                raw_scheme = ev.get("attestation_scheme")
-                att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
-                if att_scheme == "veritas/challenge/v2":
-                    from ..pqc_core import canonical_challenge_message_v2
-
-                    msg = canonical_challenge_message_v2(eff_target_digest, ref)
-                else:
-                    msg = canonical_challenge_message(eff_target_digest, ref)
+                msg = _build_attestation_challenge_msg(ev, eff_target_digest, ref, challenger_pk)
                 try:
                     ok = verify_schnorr(bytes.fromhex(challenger_pk), msg, bytes.fromhex(challenger_sig))
                 except Exception as exc:
@@ -254,14 +225,16 @@ def validate_verifiability_evidence(
             elif not _is_hex64(eff_target_digest):
                 errs.append("epistemic_mass.m_verifiability: SETTLED_BY_ORACLE cryptographic verification requires 64-hex bundle_digest (or content_sha256)")
             else:
-                raw_scheme = ev.get("attestation_scheme")
-                att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
-                if att_scheme == "veritas/settle/v2":
-                    from ..pqc_core import canonical_settlement_message_v2
-
-                    msg = canonical_settlement_message_v2(state, eff_target_digest, mechanism, evidence_ref, res_hash)
-                else:
-                    msg = canonical_settlement_message(state, eff_target_digest, mechanism, evidence_ref, res_hash)
+                msg = _build_attestation_settlement_msg(
+                    ev,
+                    state=state,
+                    eff_target_digest=eff_target_digest,
+                    mechanism=mechanism,
+                    evidence_ref=evidence_ref,
+                    res_hash=res_hash,
+                    independent=independent,
+                    pqc_field="verifier_pqc_pubkeys",
+                )
                 errs.extend(_verify_independent_sigs(
                     independent_pks=independent, raw_sigs=ev.get("verifier_sigs"),
                     message=msg, field_name="verifier_sigs", required_count=req_signers,
@@ -302,21 +275,18 @@ def validate_verifiability_evidence(
                 elif not _is_hex64(eff_target_digest):
                     errs.append("epistemic_mass.m_verifiability: SETTLED_BY_CONSENSUS cryptographic verification requires 64-hex bundle_digest (or content_sha256)")
                 else:
-                    raw_scheme = ev.get("attestation_scheme")
-                    att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
                     eff_win = raw_window if valid_window_int else None
-                    if att_scheme == "veritas/settle/v2":
-                        from ..pqc_core import canonical_settlement_message_v2
-
-                        msg = canonical_settlement_message_v2(
-                            state, eff_target_digest, mechanism, evidence_ref, "",
-                            window_blocks=eff_win,
-                        )
-                    else:
-                        msg = canonical_settlement_message(
-                            state, eff_target_digest, mechanism, evidence_ref, "",
-                            window_blocks=eff_win,
-                        )
+                    msg = _build_attestation_settlement_msg(
+                        ev,
+                        state=state,
+                        eff_target_digest=eff_target_digest,
+                        mechanism=mechanism,
+                        evidence_ref=evidence_ref,
+                        res_hash="",
+                        independent=independent,
+                        pqc_field="quorum_pqc_pubkeys",
+                        window_blocks=eff_win,
+                    )
                     errs.extend(_verify_independent_sigs(
                         independent_pks=independent, raw_sigs=ev.get("quorum_sigs"),
                         message=msg, field_name="quorum_sigs", required_count=MIN_QUORUM_INDEPENDENT_SIGNERS,
@@ -334,6 +304,8 @@ def resolve_verifiability_state(
     claimant_pubkeys: Optional[Sequence[str]] = None,
     bundle_digest: Optional[str] = None,
     content_sha256: Optional[str] = None,
+    claimant_pqc_pubkeys: Optional[Sequence[str]] = None,
+    require_pqc: bool = False,
 ) -> Tuple[str, Optional[str], Optional[str], str]:
     """Resolve M_verifiability fail-closed under Non-Derivability and Anti-Self-Certification."""
     ev = verifiability_evidence if isinstance(verifiability_evidence, dict) else {}
@@ -362,6 +334,22 @@ def resolve_verifiability_state(
             target_state, ev, claimant_pubkey=claimant_pubkey,
             claimant_pubkeys=claimant_pubkeys, bundle_digest=bundle_digest, content_sha256=content_sha256,
         )
+        if not ev_errs:
+            from ..pqc_core import evidence_has_pqc_fields, validate_pqc_verifiability_evidence
+
+            if evidence_has_pqc_fields(ev) or require_pqc:
+                eff_target_digest = str(
+                    bundle_digest or ev.get("bundle_digest") or content_sha256 or ev.get("content_sha256") or ""
+                ).strip().lower()
+                ev_errs.extend(
+                    validate_pqc_verifiability_evidence(
+                        target_state,
+                        ev,
+                        claimant_pqc_pubkeys=list(claimant_pqc_pubkeys or ()),
+                        eff_target_digest=eff_target_digest,
+                        require_pqc=require_pqc,
+                    )
+                )
         if ev_errs:
             target_state = VerifiabilityState.UNVERIFIED.value
             mechanism = None

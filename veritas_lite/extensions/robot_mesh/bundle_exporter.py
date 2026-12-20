@@ -158,7 +158,7 @@ def export_mission_bundle(
         # 1. Snapshot FleetRoster & FlightRecorder (mandatory)
         roster_out = os.path.join(artifacts_dir, "fleet_roster.json")
         with open(roster_out, "w", encoding="utf-8") as f:
-            json.dump(supervisor.fleet_roster, f, ensure_ascii=False, indent=2, sort_keys=True)
+            json.dump(supervisor.fleet_roster, f, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
             f.write("\n")
 
         shutil.copy2(
@@ -192,7 +192,7 @@ def export_mission_bundle(
             "functional_safety_boundary": "cyber_trust_only_layer0_estop_external",
         }
         with open(os.path.join(artifacts_dir, "mission_meta.json"), "w", encoding="utf-8") as f:
-            json.dump(signed_mission_meta, f, ensure_ascii=False, indent=2, sort_keys=True)
+            json.dump(signed_mission_meta, f, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
             f.write("\n")
 
         # 3. Freeze epoch artifacts directory via veritas_manifest_v1

@@ -33,8 +33,10 @@ UNVERIFIED_CONTENT_NOTICE = (
 
 EXTERNAL_TRUST_NOTICE = (
     "EXTERNAL TRUST: settlement depends on external mechanism {mechanism}. "
-    "verifiability_evidence v1 checks syntax and claimant self-certification only; "
-    "it does not authorize verifiers or prevent collusion between non-claimant parties."
+    "verifiability_evidence checks syntax and claimant key-equality anti-self-certification only; "
+    "it does not authorize verifiers, prevent single-actor Sybil keys without caller-supplied "
+    "verifier allowlists (expected_verifier_pubkeys / expected_verifier_pqc_pubkeys), "
+    "or prevent collusion between non-claimant parties."
 )
 
 VERIFIABILITY_EVIDENCE_SCHEMA_V1 = "verifiability_evidence_v1"
@@ -53,6 +55,8 @@ ALLOWED_CONSENSUS_MECHANISMS = frozenset({
 
 MIN_CONSENSUS_WINDOW_BLOCKS = 144
 MIN_QUORUM_INDEPENDENT_SIGNERS = 2
+MAX_VERIFIER_PUBKEYS = 64
+MAX_COUNTER_SEAL_ID_LEN = 256
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")

@@ -31,7 +31,7 @@ def _fmt(v: Any) -> str:
     if v is None or v == "":
         return "—(not present)"
     if isinstance(v, (dict, list)):
-        return json.dumps(v, ensure_ascii=False, indent=2)
+        return json.dumps(v, ensure_ascii=False, indent=2, allow_nan=False)
     return str(v)
 
 

@@ -31,6 +31,8 @@ CHALLENGE_ATTESTATION_SCHEME_V2 = "veritas/challenge/v2"
 
 PQC_REQUIRED_DOWNGRADE_REJECTED = "PQC_REQUIRED_DOWNGRADE_REJECTED"
 PQC_BACKEND_UNAVAILABLE = "PQC_BACKEND_UNAVAILABLE"
+MAX_VERIFIER_PUBKEYS = 64
+MAX_COUNTER_SEAL_ID_LEN = 256
 
 # Strictly lowercase 64-hex (no uppercase, no leading/trailing whitespace).
 _LOWER_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -261,12 +263,14 @@ def validate_pqc_pubkey_hex(val: Any) -> Tuple[Optional[bytes], Optional[str]]:
 
 def validate_pqc_sig_b64(val: Any) -> Tuple[Optional[bytes], Optional[str]]:
     """Require strictly canonical whitespace-free base64 decoding to 7,856 bytes."""
-    if not isinstance(val, str) or not val or not val.isascii():
+    if not isinstance(val, str) or not val:
+        return None, "pqc_sig must be a non-empty canonical ASCII base64 string"
+    if len(val) != PQC_SIG_B64_LEN:
+        return None, f"pqc_sig base64 length must be {PQC_SIG_B64_LEN} chars (got {len(val)})"
+    if not val.isascii():
         return None, "pqc_sig must be a non-empty canonical ASCII base64 string"
     if any(ch.isspace() for ch in val):
         return None, "pqc_sig must not contain whitespace"
-    if len(val) != PQC_SIG_B64_LEN:
-        return None, f"pqc_sig base64 length must be {PQC_SIG_B64_LEN} chars (got {len(val)})"
     try:
         raw = base64.b64decode(val.encode("ascii"), validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -313,7 +317,10 @@ def verify_slh_dsa(public_key: bytes, message: bytes, signature: bytes) -> bool:
     if not isinstance(signature, (bytes, bytearray, memoryview)) or len(signature) != PQC_SIG_BYTES:
         return False
     backend = require_pqc_backend()
-    return bool(backend.verify(pk, msg, bytes(signature)))
+    try:
+        return bool(backend.verify(pk, msg, bytes(signature)))
+    except (ValueError, TypeError):
+        return False
 
 
 # ─── Canonical Domain-Separated v2 Preimages ──────────────────────────
@@ -325,13 +332,23 @@ def canonical_bundle_signing_bytes_v2_from_digest(bundle_digest: str) -> bytes:
     return BUNDLE_SIG_SCHEME_V2.encode("ascii") + pk_bytes
 
 
-def canonical_challenge_message_v2(target_digest: str, challenge_ref: str) -> bytes:
+def canonical_challenge_message_v2(
+    target_digest: str,
+    challenge_ref: str,
+    *,
+    challenger_pubkey: str = "",
+    challenger_pqc_pubkey: str = "",
+    pqc_alg: str = PQC_ALG_SLH_DSA_SHA2_128S,
+) -> bytes:
     """Domain-separated canonical message for hybrid v2 CHALLENGED attestations."""
     payload = {
-        "target_digest": str(target_digest or "").strip().lower(),
         "challenge_ref": str(challenge_ref or "").strip(),
+        "challenger_pqc_pubkey": str(challenger_pqc_pubkey or "").strip(),
+        "challenger_pubkey": str(challenger_pubkey or "").strip().lower(),
+        "pqc_alg": str(pqc_alg or "").strip(),
+        "target_digest": str(target_digest or "").strip().lower(),
     }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
     return f"{CHALLENGE_ATTESTATION_SCHEME_V2}\n{body}".encode("utf-8")
 
 
@@ -342,6 +359,10 @@ def canonical_settlement_message_v2(
     evidence_ref: str,
     resolution_hash: str = "",
     window_blocks: Optional[int] = None,
+    *,
+    signer_pubkeys: Sequence[str] = (),
+    pqc_signer_pubkeys: Sequence[str] = (),
+    pqc_alg: str = PQC_ALG_SLH_DSA_SHA2_128S,
 ) -> bytes:
     """Domain-separated canonical message for hybrid v2 SETTLED_* attestations."""
     eff_window: Optional[int]
@@ -349,15 +370,20 @@ def canonical_settlement_message_v2(
         eff_window = int(window_blocks)
     else:
         eff_window = None
+    norm_signers = sorted({str(pk or "").strip().lower() for pk in signer_pubkeys if str(pk or "").strip()})
+    norm_pqc_signers = sorted({str(pk or "").strip() for pk in pqc_signer_pubkeys if str(pk or "").strip()})
     payload: Dict[str, Any] = {
+        "evidence_ref": str(evidence_ref or "").strip(),
+        "mechanism": str(mechanism or "").strip(),
+        "pqc_alg": str(pqc_alg or "").strip(),
+        "pqc_signer_pubkeys": norm_pqc_signers,
+        "resolution_hash": str(resolution_hash or "").strip().lower(),
+        "signer_pubkeys": norm_signers,
         "state": str(state or "").strip().upper(),
         "target_digest": str(target_digest or "").strip().lower(),
-        "mechanism": str(mechanism or "").strip(),
-        "evidence_ref": str(evidence_ref or "").strip(),
-        "resolution_hash": str(resolution_hash or "").strip().lower(),
         "window_blocks": eff_window,
     }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
     return f"{SETTLEMENT_ATTESTATION_SCHEME_V2}\n{body}".encode("utf-8")
 
 
@@ -400,6 +426,8 @@ def sign_challenge_evidence_v2(
     ref = str(challenge_txid or counter_seal_id or "").strip()
     if not ref:
         raise ValueError("challenge_txid or counter_seal_id is required")
+    if len(ref) > MAX_COUNTER_SEAL_ID_LEN or len(str(counter_seal_id or "").strip()) > MAX_COUNTER_SEAL_ID_LEN:
+        raise ValueError(f"challenge_txid/counter_seal_id exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
     target = str(bundle_digest or content_sha256 or "").strip().lower()
     if not _is_hex64(target):
         raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
@@ -417,7 +445,13 @@ def sign_challenge_evidence_v2(
         pqc_pub_hex = derived_pub_hex
 
     pub_hex = xonly_pubkey_from_privkey(challenger_privkey).hex()
-    msg_v2 = canonical_challenge_message_v2(target, ref)
+    msg_v2 = canonical_challenge_message_v2(
+        target,
+        ref,
+        challenger_pubkey=pub_hex,
+        challenger_pqc_pubkey=pqc_pub_hex,
+        pqc_alg=PQC_ALG_SLH_DSA_SHA2_128S,
+    )
 
     sig_bip = sign_schnorr(challenger_privkey, msg_v2).hex()
     sig_pqc = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
@@ -471,11 +505,15 @@ def sign_settlement_evidence_v2(
         raise ValueError(f"Unsupported settlement state: {st!r}")
     if _has_control_chars(evidence_ref):
         raise ValueError("evidence_ref must not contain control characters")
+    if len(str(evidence_ref or "").strip()) > MAX_COUNTER_SEAL_ID_LEN:
+        raise ValueError(f"evidence_ref exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
     target = str(bundle_digest or content_sha256 or "").strip().lower()
     if not _is_hex64(target):
         raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
     if not signer_privkeys or len(signer_privkeys) != len(pqc_signer_privkeys):
         raise ValueError("signer_privkeys and pqc_signer_privkeys must be non-empty and have equal length")
+    if len(signer_privkeys) > MAX_VERIFIER_PUBKEYS:
+        raise ValueError(f"signer_privkeys exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})")
     if pqc_signer_pubkeys is not None and len(pqc_signer_pubkeys) != len(pqc_signer_privkeys):
         raise ValueError("pqc_signer_pubkeys must have the same length as pqc_signer_privkeys")
 
@@ -485,19 +523,10 @@ def sign_settlement_evidence_v2(
             raise ValueError("window_blocks must be an integer, not bool")
         eff_window = int(MIN_CONSENSUS_WINDOW_BLOCKS if window_blocks is None else window_blocks)
 
-    msg_v2 = canonical_settlement_message_v2(
-        st, target, mechanism, evidence_ref, resolution_hash, window_blocks=eff_window
-    )
+    pubkeys: List[str] = [xonly_pubkey_from_privkey(pk_bytes).hex() for pk_bytes in signer_privkeys]
 
-    pubkeys: List[str] = []
-    sigs: Dict[str, str] = {}
-    for pk_bytes in signer_privkeys:
-        pub_hex = xonly_pubkey_from_privkey(pk_bytes).hex()
-        pubkeys.append(pub_hex)
-        sigs[pub_hex] = sign_schnorr(pk_bytes, msg_v2).hex()
-
+    pqc_sks: List[bytes] = []
     pqc_pubkeys: List[str] = []
-    pqc_sigs: Dict[str, str] = {}
     for idx, sk_pqc_raw in enumerate(pqc_signer_privkeys):
         sk_pqc = _check_raw_sk(sk_pqc_raw)
         # FIPS 205 SK layout: SK.seed || SK.prf || PK.seed || PK.root (last 32 B = PK)
@@ -511,8 +540,29 @@ def sign_settlement_evidence_v2(
                 raise ValueError(f"pqc_signer_pubkeys[{idx}] does not match pqc_signer_privkeys[{idx}]")
         else:
             pqc_pub = derived_pqc_pub
+        pqc_sks.append(sk_pqc)
         pqc_pubkeys.append(pqc_pub)
-        pqc_sigs[pqc_pub] = encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
+
+    msg_v2 = canonical_settlement_message_v2(
+        st,
+        target,
+        mechanism,
+        evidence_ref,
+        resolution_hash,
+        window_blocks=eff_window,
+        signer_pubkeys=pubkeys,
+        pqc_signer_pubkeys=pqc_pubkeys,
+        pqc_alg=PQC_ALG_SLH_DSA_SHA2_128S,
+    )
+
+    sigs: Dict[str, str] = {
+        pub_hex: sign_schnorr(pk_bytes, msg_v2).hex()
+        for pk_bytes, pub_hex in zip(signer_privkeys, pubkeys)
+    }
+    pqc_sigs: Dict[str, str] = {
+        pqc_pub: encode_pqc_sig_b64(sign_slh_dsa(sk_pqc, msg_v2))
+        for sk_pqc, pqc_pub in zip(pqc_sks, pqc_pubkeys)
+    }
 
     digest_field = {"bundle_digest": target} if bundle_digest else {"content_sha256": target}
     if st == VerifiabilityState.SETTLED_BY_ORACLE.value:
@@ -553,6 +603,9 @@ def _check_claimant_pqc_overlap(
     """Validate 64-lowercase-hex PQC pubkeys and fail-closed on claimant overlap."""
     if not isinstance(raw_pks, (list, tuple)) or not raw_pks:
         errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires non-empty '{field_name}'")
+        return []
+    if len(raw_pks) > MAX_VERIFIER_PUBKEYS:
+        errs.append(f"epistemic_mass.m_verifiability: '{field_name}' exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})")
         return []
     unique_pks: List[str] = []
     seen: Set[str] = set()
@@ -633,15 +686,30 @@ def validate_pqc_verifiability_evidence(
         sig_bytes, sig_err = validate_pqc_sig_b64(csig)
         if sig_err:
             errs.append(f"epistemic_mass.m_verifiability: challenger_pqc_sig invalid ({sig_err})")
+        ref = str(ev.get("challenge_txid") or ev.get("counter_seal_id") or ev.get("evidence_ref") or "").strip()
+        if len(ref) > MAX_COUNTER_SEAL_ID_LEN:
+            errs.append(f"epistemic_mass.m_verifiability: challenge reference exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
+            return errs
         if errs or pk_bytes is None or sig_bytes is None:
             return errs
         backend = get_pqc_backend()
         if backend is None:
             errs.append(f"epistemic_mass.m_verifiability: {PQC_BACKEND_UNAVAILABLE}")
             return errs
-        ref = str(ev.get("challenge_txid") or ev.get("counter_seal_id") or ev.get("evidence_ref") or "").strip()
-        msg = canonical_challenge_message_v2(eff_target_digest, ref)
-        if not backend.verify(pk_bytes, msg, sig_bytes):
+        bip_cpk = str(ev.get("challenger_pubkey") or "").strip().lower()
+        msg = canonical_challenge_message_v2(
+            eff_target_digest,
+            ref,
+            challenger_pubkey=bip_cpk,
+            challenger_pqc_pubkey=str(cpk),
+            pqc_alg=str(ev.get("pqc_alg") or "").strip(),
+        )
+        try:
+            ok_pqc = backend.verify(pk_bytes, msg, sig_bytes)
+        except (ValueError, TypeError) as exc:
+            errs.append(f"epistemic_mass.m_verifiability: challenger_pqc_sig SLH-DSA verify error ({exc})")
+            return errs
+        if not ok_pqc:
             errs.append("epistemic_mass.m_verifiability: challenger_pqc_sig SLH-DSA signature INVALID")
         return errs
 
@@ -669,6 +737,9 @@ def validate_pqc_verifiability_evidence(
         if not isinstance(raw_bip_pks, (list, tuple)) or not raw_bip_pks:
             errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires non-empty '{bip_pk_field}'")
             unique_bip_pks: List[str] = []
+        elif len(raw_bip_pks) > MAX_VERIFIER_PUBKEYS:
+            errs.append(f"epistemic_mass.m_verifiability: '{bip_pk_field}' exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})")
+            unique_bip_pks = []
         else:
             unique_bip_pks = list(
                 dict.fromkeys(str(pk).strip().lower() for pk in raw_bip_pks if _is_hex64(pk))
@@ -681,6 +752,9 @@ def validate_pqc_verifiability_evidence(
         raw_sigs = ev.get(sig_field)
         if not isinstance(raw_sigs, dict) or not raw_sigs:
             errs.append(f"epistemic_mass.m_verifiability: {state} v2 requires '{sig_field}' mapping pubkey->base64")
+            return errs
+        if len(raw_sigs) > MAX_VERIFIER_PUBKEYS:
+            errs.append(f"epistemic_mass.m_verifiability: '{sig_field}' exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})")
             return errs
 
         independent_pqc_set = set(independent_pqc)
@@ -720,6 +794,9 @@ def validate_pqc_verifiability_evidence(
             return errs
 
         evidence_ref = str(ev.get("evidence_ref") or "").strip()
+        if len(evidence_ref) > MAX_COUNTER_SEAL_ID_LEN:
+            errs.append(f"epistemic_mass.m_verifiability: 'evidence_ref' exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
+            return errs
         res_hash = str(ev.get("resolution_hash") or "").strip()
         raw_window = ev.get("window_blocks")
         eff_win = int(raw_window) if (state == "SETTLED_BY_CONSENSUS" and isinstance(raw_window, int) and not isinstance(raw_window, bool)) else None
@@ -730,10 +807,18 @@ def validate_pqc_verifiability_evidence(
             evidence_ref,
             res_hash if state == "SETTLED_BY_ORACLE" else "",
             window_blocks=eff_win,
+            signer_pubkeys=unique_bip_pks,
+            pqc_signer_pubkeys=independent_pqc,
+            pqc_alg=str(ev.get("pqc_alg") or "").strip(),
         )
         verified = 0
         for pk_b, sig_b, pk_hex in parsed_entries:
-            if not backend.verify(pk_b, msg, sig_b):
+            try:
+                ok_pqc = backend.verify(pk_b, msg, sig_b)
+            except (ValueError, TypeError) as exc:
+                errs.append(f"epistemic_mass.m_verifiability: '{sig_field}[{pk_hex[:12]}...]' SLH-DSA verify error ({exc})")
+                continue
+            if not ok_pqc:
                 errs.append(f"epistemic_mass.m_verifiability: '{sig_field}[{pk_hex[:12]}...]' SLH-DSA signature INVALID")
             else:
                 verified += 1

@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sys
 
 _LOG = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ except ImportError as _exc:
     _RUST_CORE_AVAILABLE = False
 
 SCHNORR_SIGNATURE_LENGTH = 64
+SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 VERITAS_SIGNING_PURPOSE = 8374
 VERITAS_DEFAULT_SIGNING_PATH = "m/8374'/0'/0'/0/0"
 KEY_TYPE_BIP340_UNTWEAKED = "bip340-untweaked-xonly"
@@ -60,6 +62,17 @@ def _raw_priv(privkey):
     return None
 
 
+def _ensure_native_embit_secp256k1() -> None:
+    """Fail closed if embit silently fell back to non-constant-time py_secp256k1."""
+    if os.environ.get("VERITAS_ALLOW_PY_SECP256K1") == "1":
+        return
+    if "embit.util.py_secp256k1" in sys.modules or "embit.util.ctypes_secp256k1" not in sys.modules:
+        raise RuntimeError(
+            "Native libsecp256k1 required; embit fell back to non-constant-time py_secp256k1 "
+            "(set VERITAS_ALLOW_PY_SECP256K1=1 only for testing)"
+        )
+
+
 def xonly_pubkey_from_privkey(privkey) -> bytes:
     """Return the 32-byte x-only Taproot/BIP-340 public key for a 32-byte secret."""
     raw = _raw_priv(privkey)
@@ -67,8 +80,12 @@ def xonly_pubkey_from_privkey(privkey) -> bytes:
         raise TypeError("privkey must be 32-byte secret or expose .secret")
     from embit import ec
 
+    _ensure_native_embit_secp256k1()
     pub = ec.PrivateKey(raw).get_public_key()
-    return bytes(pub.sec()[1:])
+    xonly = bytes(pub.sec()[1:])
+    if not (0 < int.from_bytes(xonly, "big") < SECP256K1_P):
+        raise ValueError("Derived x-only public key outside valid secp256k1 field range")
+    return xonly
 
 
 def _sign_digest32(privkey, digest: bytes, context: str) -> bytes:
@@ -81,9 +98,12 @@ def _sign_digest32(privkey, digest: bytes, context: str) -> bytes:
         else:
             return assert_schnorr_signature(sig, context=context)
     if hasattr(privkey, "schnorr_sign"):
+        from embit import ec  # noqa: F401
+        _ensure_native_embit_secp256k1()
         key_obj = privkey
     elif raw_priv is not None:
         from embit import ec
+        _ensure_native_embit_secp256k1()
         key_obj = ec.PrivateKey(raw_priv)
     else:
         raise TypeError("privkey must be a 32-byte secret or expose schnorr_sign")
@@ -128,6 +148,9 @@ def _verify_digest32(pubkey, digest: bytes, signature: bytes, context: str) -> b
     raw_pub = _raw_xonly(pubkey)
     if raw_pub is None:
         return False
+    x_int = int.from_bytes(raw_pub, "big")
+    if not (0 < x_int < SECP256K1_P):
+        return False
     if _RUST_CORE_AVAILABLE and _vc is not None and hasattr(_vc, "py_verify_schnorr"):
         try:
             return bool(_vc.py_verify_schnorr(raw_pub, digest, signature))
@@ -135,6 +158,7 @@ def _verify_digest32(pubkey, digest: bytes, signature: bytes, context: str) -> b
             _LOG.debug("Optional veritas_core.py_verify_schnorr unavailable, falling back to embit: %s", exc)
     from embit import ec
 
+    _ensure_native_embit_secp256k1()
     try:
         pub = pubkey if isinstance(pubkey, ec.PublicKey) else ec.PublicKey.from_xonly(raw_pub)
         sig_obj = ec.SchnorrSig.parse(signature)
@@ -166,13 +190,16 @@ def generate_signing_keypair() -> dict:
     """
     from embit import ec
 
-    while True:
+    _ensure_native_embit_secp256k1()
+    for _ in range(64):
         raw = os.urandom(32)
         try:
             priv = ec.PrivateKey(raw)
-        except Exception:
+            break
+        except ec.ECError:
             continue
-        break
+    else:
+        raise RuntimeError("Failed to generate valid secp256k1 private key after 64 attempts")
     pub = priv.get_public_key()
     return {
         "schema": "veritas_signing_key_v1",
@@ -207,6 +234,8 @@ def derive_veritas_signing_key(
         raise ValueError(f"index must be an int in [0, 2**31), got {index!r}")
 
     from embit import bip32
+
+    _ensure_native_embit_secp256k1()
 
     path_str = f"m/{VERITAS_SIGNING_PURPOSE}'/0'/{account}'/{role}/{index}"
     embit_path = f"m/{VERITAS_SIGNING_PURPOSE}h/0h/{account}h/{role}/{index}"
@@ -247,6 +276,8 @@ def derive_bip86_receive(seed: bytes) -> dict:
         raise ValueError("seed must be bytes of at least 16 bytes")
     from embit import bip32
     from embit.script import p2tr
+
+    _ensure_native_embit_secp256k1()
 
     root = bip32.HDKey.from_seed(bytes(seed))
     child = root.derive(BIP86_EMBIT_PATH)

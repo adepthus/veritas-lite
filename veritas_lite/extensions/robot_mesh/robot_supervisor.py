@@ -15,6 +15,7 @@ Functional Safety Boundary:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
@@ -22,7 +23,12 @@ import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from ..._file_lock import _sidecar_file_lock
+from ..._file_lock import (
+    _sidecar_file_lock,
+    open_append_no_symlink,
+    open_read_no_symlink,
+    reject_symlink_path,
+)
 from ..._json_strict import strict_json_load_file, strict_json_loads
 from ...agent_gate import PreExecutionGateError, VeritasToolGate, _canonical_json_bytes
 from ...timestamp_engine import (
@@ -91,21 +97,17 @@ class TelemetryMerkleBatcher:
 
 
 def _append_jsonl_locked(path: str, record: Mapping[str, Any]) -> None:
+    reject_symlink_path(path)
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    line = (json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    line = (json.dumps(dict(record), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     with _sidecar_file_lock(path):
-        with open(path, "a+b") as f:
+        with open_append_no_symlink(path) as f:
             f.seek(0, os.SEEK_END)
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
-    if sys.platform != "win32":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
 
 
 class RobotNodeSupervisor:
@@ -193,93 +195,99 @@ class RobotNodeSupervisor:
 
     def _load_persisted_state(self) -> None:
         """Rehydrate cryptographically verified peer tips and quarantine votes across restarts (fail-closed)."""
+        if os.path.islink(self.observed_tips_path):
+            raise PreExecutionGateError(f"Refusing symlink persisted observed_tips_path: {self.observed_tips_path}")
         if os.path.isfile(self.observed_tips_path):
             try:
-                with open(self.observed_tips_path, "r", encoding="utf-8") as f:
-                    for line_no, raw_line in enumerate(f, start=1):
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            rec = strict_json_loads(line)
-                            tip = TipGossip.from_dict(rec)
-                        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-                            raise PreExecutionGateError(
-                                f"Corrupt persisted TipGossip at {self.observed_tips_path}:{line_no}: {exc}"
-                            ) from exc
-                        # Historical persisted tips only verify cryptographic signature integrity;
-                        # active roster/revocation checks apply to live gossip & quorum evaluation.
-                        ok_tip, tip_err = verify_tip_gossip(tip, roster=None)
-                        if not ok_tip:
-                            raise PreExecutionGateError(
-                                f"Invalid persisted TipGossip at {self.observed_tips_path}:{line_no}: {tip_err}"
-                            )
-                        key = (tip.pubkey.strip().lower(), tip.step_index)
-                        self._observed_tips.setdefault(key, tip)
-            except OSError as exc:
+                with open_read_no_symlink(self.observed_tips_path) as bf:
+                    with io.TextIOWrapper(bf, encoding="utf-8") as f:
+                        for line_no, raw_line in enumerate(f, start=1):
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                rec = strict_json_loads(line)
+                                tip = TipGossip.from_dict(rec)
+                            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                                raise PreExecutionGateError(
+                                    f"Corrupt persisted TipGossip at {self.observed_tips_path}:{line_no}: {exc}"
+                                ) from exc
+                            # Historical persisted tips only verify cryptographic signature integrity;
+                            # active roster/revocation checks apply to live gossip & quorum evaluation.
+                            ok_tip, tip_err = verify_tip_gossip(tip, roster=None)
+                            if not ok_tip:
+                                raise PreExecutionGateError(
+                                    f"Invalid persisted TipGossip at {self.observed_tips_path}:{line_no}: {tip_err}"
+                                )
+                            key = (tip.pubkey.strip().lower(), tip.step_index)
+                            self._observed_tips.setdefault(key, tip)
+            except (OSError, UnicodeDecodeError) as exc:
                 raise PreExecutionGateError(
                     f"Cannot read persisted observed_tips_path {self.observed_tips_path}: {exc}"
                 ) from exc
 
+        if os.path.islink(self.quarantine_log_path):
+            raise PreExecutionGateError(f"Refusing symlink persisted quarantine_log_path: {self.quarantine_log_path}")
         if os.path.isfile(self.quarantine_log_path):
             targets: Set[str] = set()
             summary_keys = {"target_pubkey", "quarantined", "approving_pubkeys", "triggered_by_operator"}
             try:
-                with open(self.quarantine_log_path, "r", encoding="utf-8") as f:
-                    for line_no, raw_line in enumerate(f, start=1):
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            rec = strict_json_loads(line)
-                        except (ValueError, json.JSONDecodeError) as exc:
-                            raise PreExecutionGateError(
-                                f"Corrupt JSON in persisted quarantine_log at {self.quarantine_log_path}:{line_no}: {exc}"
-                            ) from exc
-                        if not isinstance(rec, dict):
-                            raise PreExecutionGateError(
-                                f"Invalid non-object record in {self.quarantine_log_path}:{line_no}"
-                            )
-                        if "voter_pubkey" in rec or "sig" in rec:
+                with open_read_no_symlink(self.quarantine_log_path) as bf:
+                    with io.TextIOWrapper(bf, encoding="utf-8") as f:
+                        for line_no, raw_line in enumerate(f, start=1):
+                            line = raw_line.strip()
+                            if not line:
+                                continue
                             try:
-                                vote = QuarantineVote.from_dict(rec)
-                            except (ValueError, TypeError) as exc:
+                                rec = strict_json_loads(line)
+                            except (ValueError, json.JSONDecodeError) as exc:
                                 raise PreExecutionGateError(
-                                    f"Malformed QuarantineVote at {self.quarantine_log_path}:{line_no}: {exc}"
+                                    f"Corrupt JSON in persisted quarantine_log at {self.quarantine_log_path}:{line_no}: {exc}"
                                 ) from exc
-                            # Historical votes check signature integrity; live roster/revocation
-                            # membership is enforced when evaluate_quarantine_decision runs.
-                            ok_v, v_err = verify_quarantine_vote(vote, roster=None)
-                            if not ok_v:
+                            if not isinstance(rec, dict):
                                 raise PreExecutionGateError(
-                                    f"Invalid QuarantineVote signature at {self.quarantine_log_path}:{line_no}: {v_err}"
+                                    f"Invalid non-object record in {self.quarantine_log_path}:{line_no}"
                                 )
-                            key = self._vote_dedup_key(vote)
-                            if key not in self._seen_vote_keys:
-                                self._seen_vote_keys.add(key)
-                                self._quarantine_votes.append(vote)
-                            targets.add(vote.target_pubkey.strip().lower())
-                        elif set(rec.keys()) == summary_keys:
-                            try:
-                                normalize_hex64(rec["target_pubkey"], "target_pubkey")
-                                if not isinstance(rec["quarantined"], bool) or not isinstance(
-                                    rec["triggered_by_operator"], bool
-                                ):
-                                    raise ValueError("summary flags must be booleans")
-                                approvers = rec["approving_pubkeys"]
-                                if not isinstance(approvers, list):
-                                    raise ValueError("approving_pubkeys must be a list")
-                                for ap in approvers:
-                                    normalize_hex64(ap, "approving_pubkey")
-                            except ValueError as exc:
+                            if "voter_pubkey" in rec or "sig" in rec:
+                                try:
+                                    vote = QuarantineVote.from_dict(rec)
+                                except (ValueError, TypeError) as exc:
+                                    raise PreExecutionGateError(
+                                        f"Malformed QuarantineVote at {self.quarantine_log_path}:{line_no}: {exc}"
+                                    ) from exc
+                                # Historical votes check signature integrity; live roster/revocation
+                                # membership is enforced when evaluate_quarantine_decision runs.
+                                ok_v, v_err = verify_quarantine_vote(vote, roster=None)
+                                if not ok_v:
+                                    raise PreExecutionGateError(
+                                        f"Invalid QuarantineVote signature at {self.quarantine_log_path}:{line_no}: {v_err}"
+                                    )
+                                key = self._vote_dedup_key(vote)
+                                if key not in self._seen_vote_keys:
+                                    self._seen_vote_keys.add(key)
+                                    self._quarantine_votes.append(vote)
+                                targets.add(vote.target_pubkey.strip().lower())
+                            elif set(rec.keys()) == summary_keys:
+                                try:
+                                    normalize_hex64(rec["target_pubkey"], "target_pubkey")
+                                    if not isinstance(rec["quarantined"], bool) or not isinstance(
+                                        rec["triggered_by_operator"], bool
+                                    ):
+                                        raise ValueError("summary flags must be booleans")
+                                    approvers = rec["approving_pubkeys"]
+                                    if not isinstance(approvers, list):
+                                        raise ValueError("approving_pubkeys must be a list")
+                                    for ap in approvers:
+                                        normalize_hex64(ap, "approving_pubkey")
+                                except ValueError as exc:
+                                    raise PreExecutionGateError(
+                                        f"Malformed quarantine decision summary at {self.quarantine_log_path}:{line_no}: {exc}"
+                                    ) from exc
+                            else:
                                 raise PreExecutionGateError(
-                                    f"Malformed quarantine decision summary at {self.quarantine_log_path}:{line_no}: {exc}"
-                                ) from exc
-                        else:
-                            raise PreExecutionGateError(
-                                f"Unknown record schema in {self.quarantine_log_path}:{line_no}"
-                            )
-            except OSError as exc:
+                                    f"Unknown record schema in {self.quarantine_log_path}:{line_no}"
+                                )
+            except (OSError, UnicodeDecodeError) as exc:
                 raise PreExecutionGateError(
                     f"Cannot read persisted quarantine_log_path {self.quarantine_log_path}: {exc}"
                 ) from exc
@@ -337,7 +345,7 @@ class RobotNodeSupervisor:
                 self.fleet_roster, expected_operator_pubkey=self.operator_pubkey
             )
             if not ok_roster:
-                _halt("ROSTER_INVALID", "; ".join(roster_errs), json.dumps(roster_errs))
+                _halt("ROSTER_INVALID", "; ".join(roster_errs), json.dumps(roster_errs, allow_nan=False))
 
             if not is_authorized_member(self.fleet_roster, self.pubkey_hex):
                 _halt("NODE_REVOKED_OR_UNAUTHORIZED", "robot pubkey not active in fleet_roster", self.pubkey_hex)
@@ -540,7 +548,7 @@ class RobotNodeSupervisor:
                     falsifier="peer must not equivocate at this step_index",
                     input_sha256=tip.rolling_hash,
                     procedure_sha256=sha256_hex("veritas/mesh-witness-anchor/v1"),
-                    output_sha256=sha256_hex(json.dumps(receipt.to_dict(), sort_keys=True)),
+                    output_sha256=sha256_hex(json.dumps(receipt.to_dict(), sort_keys=True, allow_nan=False)),
                     privkey=self._privkey,
                     require_signatures=True,
                     expected_pubkey=self.pubkey_hex,
@@ -594,6 +602,7 @@ class RobotNodeSupervisor:
                             "approvers": decision.approving_pubkeys,
                         },
                         sort_keys=True,
+                        allow_nan=False,
                     )
                 )
                 if t_pub == self.pubkey_hex:

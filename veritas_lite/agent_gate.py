@@ -19,14 +19,18 @@ Fail-closed guarantees:
 """
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
+import collections
+import copy
 import dataclasses
 import datetime
 import decimal
 import enum
 import functools
 import inspect
+import io
 import json
 import math
 import pathlib
@@ -34,6 +38,7 @@ import threading
 import uuid
 from typing import Any, Callable, Dict, Optional, Set, Tuple
 
+from ._file_lock import _sidecar_file_lock, reject_symlink_path
 from .crypto_core import xonly_pubkey_from_privkey
 from .veritas_ai_bundle import build_ai_bundle, write_ai_bundle
 from .veritas_iteration_loop import (
@@ -67,11 +72,26 @@ def _canonical_sort_key(normalized: Any) -> str:
     )
 
 
-def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
+def _snapshot_value(obj: Any, label: str) -> Any:
+    try:
+        return copy.deepcopy(obj)
+    except Exception as exc:
+        raise PreExecutionGateError(f"Cannot snapshot {label} for pre-execution gate: {exc}") from exc
+
+
+def _normalize_for_json(
+    obj: Any,
+    _seen: Optional[Set[int]] = None,
+    *,
+    _depth: int = 0,
+    max_depth: int = 64,
+) -> Any:
     """Canonically normalize arbitrary Python objects into deterministic JSON-safe values.
 
     Never falls back to `repr()` or memory addresses (`0x7f...`).
     """
+    if _depth > max_depth:
+        raise PreExecutionGateError(f"Object nesting depth exceeds maximum ({max_depth})")
     if obj is None:
         return None
     if isinstance(obj, enum.Enum):
@@ -79,7 +99,7 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
             "__type__": "enum",
             "cls": _qualified_name(type(obj)),
             "name": obj.name,
-            "value": _normalize_for_json(obj.value, _seen),
+            "value": _normalize_for_json(obj.value, _seen, _depth=_depth + 1, max_depth=max_depth),
         }
     if isinstance(obj, bool):
         return obj
@@ -90,6 +110,8 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
             return {"__type__": "float", "v": "NaN"}
         if math.isinf(obj):
             return {"__type__": "float", "v": "Infinity" if obj > 0 else "-Infinity"}
+        if obj == 0.0:
+            return 0.0
         return obj
     if isinstance(obj, str):
         return obj
@@ -98,6 +120,24 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
             "__type__": "bytes_b64",
             "v": base64.b64encode(bytes(obj)).decode("ascii"),
         }
+    if isinstance(obj, io.BytesIO):
+        return {
+            "__type__": "BytesIO",
+            "v": base64.b64encode(obj.getvalue()).decode("ascii"),
+        }
+    if isinstance(obj, io.StringIO):
+        return {
+            "__type__": "StringIO",
+            "v": obj.getvalue(),
+        }
+    if isinstance(obj, io.IOBase):
+        raise PreExecutionGateError(
+            f"Unserializable IO object {type(obj).__name__} rejected by pre-execution gate"
+        )
+    if inspect.isgenerator(obj) or inspect.iscoroutine(obj) or inspect.isasyncgen(obj):
+        raise PreExecutionGateError(
+            f"Unserializable stateful {type(obj).__name__} rejected by pre-execution gate"
+        )
     if isinstance(obj, pathlib.PurePath):
         return {"__type__": "path", "v": str(obj)}
     if isinstance(obj, uuid.UUID):
@@ -119,25 +159,45 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
     try:
         if isinstance(obj, dict):
             if all(type(k) is str for k in obj.keys()) and "__type__" not in obj:
-                return {k: _normalize_for_json(obj[k], _seen) for k in sorted(obj.keys())}
+                return {
+                    k: _normalize_for_json(obj[k], _seen, _depth=_depth + 1, max_depth=max_depth)
+                    for k in sorted(obj.keys())
+                }
             pairs = [
-                [_normalize_for_json(k, _seen), _normalize_for_json(v, _seen)]
+                [
+                    _normalize_for_json(k, _seen, _depth=_depth + 1, max_depth=max_depth),
+                    _normalize_for_json(v, _seen, _depth=_depth + 1, max_depth=max_depth),
+                ]
                 for k, v in obj.items()
             ]
             pairs.sort(key=_canonical_sort_key)
             return {"__type__": "dict", "items": pairs}
 
         if isinstance(obj, list):
-            return [_normalize_for_json(item, _seen) for item in obj]
+            return [_normalize_for_json(item, _seen, _depth=_depth + 1, max_depth=max_depth) for item in obj]
 
         if isinstance(obj, tuple):
             return {
                 "__type__": "tuple",
-                "v": [_normalize_for_json(item, _seen) for item in obj],
+                "v": [_normalize_for_json(item, _seen, _depth=_depth + 1, max_depth=max_depth) for item in obj],
+            }
+
+        if isinstance(obj, collections.deque):
+            return {
+                "__type__": "deque",
+                "maxlen": obj.maxlen,
+                "v": [_normalize_for_json(item, _seen, _depth=_depth + 1, max_depth=max_depth) for item in obj],
+            }
+
+        if isinstance(obj, array.array):
+            return {
+                "__type__": "array",
+                "typecode": obj.typecode,
+                "v": [_normalize_for_json(item, _seen, _depth=_depth + 1, max_depth=max_depth) for item in obj],
             }
 
         if isinstance(obj, (set, frozenset)):
-            items = [_normalize_for_json(item, _seen) for item in obj]
+            items = [_normalize_for_json(item, _seen, _depth=_depth + 1, max_depth=max_depth) for item in obj]
             items.sort(key=_canonical_sort_key)
             return {
                 "__type__": "frozenset" if isinstance(obj, frozenset) else "set",
@@ -146,7 +206,7 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
 
         if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
             fields = {
-                f.name: _normalize_for_json(getattr(obj, f.name), _seen)
+                f.name: _normalize_for_json(getattr(obj, f.name), _seen, _depth=_depth + 1, max_depth=max_depth)
                 for f in sorted(dataclasses.fields(obj), key=lambda field: field.name)
             }
             return {
@@ -159,13 +219,13 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
             return {
                 "__type__": "exception",
                 "cls": _qualified_name(type(obj)),
-                "args": [_normalize_for_json(a, _seen) for a in obj.args],
+                "args": [_normalize_for_json(a, _seen, _depth=_depth + 1, max_depth=max_depth) for a in obj.args],
             }
 
         if inspect.ismethod(obj):
             return {
                 "__type__": "method",
-                "self": _normalize_for_json(obj.__self__, _seen),
+                "self": _normalize_for_json(obj.__self__, _seen, _depth=_depth + 1, max_depth=max_depth),
                 "name": _qualified_name(obj.__func__),
             }
 
@@ -177,10 +237,11 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
             }
 
         attrs: Dict[str, Any] = {}
-        if hasattr(obj, "__dict__"):
+        has_dict = hasattr(obj, "__dict__")
+        if has_dict:
             raw_dict = vars(obj)
             for k in sorted(raw_dict.keys(), key=str):
-                attrs[str(k)] = _normalize_for_json(raw_dict[k], _seen)
+                attrs[str(k)] = _normalize_for_json(raw_dict[k], _seen, _depth=_depth + 1, max_depth=max_depth)
         slot_names: Set[str] = set()
         for base in type(obj).__mro__:
             slots = getattr(base, "__slots__", ())
@@ -188,11 +249,17 @@ def _normalize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
                 slot_names.add(slots)
             else:
                 slot_names.update(slots)
-        for slot in sorted(slot_names):
-            if slot in ("__dict__", "__weakref__") or slot in attrs:
+        effective_slots = {s for s in slot_names if s not in ("__dict__", "__weakref__")}
+        if not has_dict and not effective_slots:
+            raise PreExecutionGateError(
+                f"Opaque unserializable object {_qualified_name(type(obj))!r} "
+                "(no __dict__ or non-empty __slots__) rejected by pre-execution gate"
+            )
+        for slot in sorted(effective_slots):
+            if slot in attrs:
                 continue
             if hasattr(obj, slot):
-                attrs[slot] = _normalize_for_json(getattr(obj, slot), _seen)
+                attrs[slot] = _normalize_for_json(getattr(obj, slot), _seen, _depth=_depth + 1, max_depth=max_depth)
         return {
             "__type__": "object",
             "cls": _qualified_name(type(obj)),
@@ -262,7 +329,7 @@ class VeritasToolGate:
             raise ValueError("chain_path must be a non-empty file path")
         if require_signed_precommit and privkey is None:
             raise ValueError("require_signed_precommit=True requires a 32-byte privkey")
-        self.chain_path = str(chain_path)
+        self.chain_path = reject_symlink_path(str(chain_path))
         self._privkey = bytes(privkey) if privkey is not None else None
         self.require_signed_precommit = bool(require_signed_precommit)
         self.policy_fn = policy_fn
@@ -292,15 +359,17 @@ class VeritasToolGate:
         if self.require_signed_precommit and self._privkey is None:
             raise PreExecutionGateError(f"Tool '{tool}' blocked: signed pre-commit required but privkey is absent")
 
+        committed_args = _snapshot_value(args_payload, "args_payload")
+        policy_args = _snapshot_value(committed_args, "args_payload")
         if self.policy_fn is not None:
             try:
-                allowed = bool(self.policy_fn(tool, args_payload, hyp, fal))
+                allowed = bool(self.policy_fn(tool, policy_args, hyp, fal))
             except Exception as exc:
                 raise PreExecutionGateError(f"Tool '{tool}' blocked by policy_fn error: {exc}") from exc
             if not allowed:
                 raise PreExecutionGateError(f"Tool '{tool}' blocked by policy_fn")
 
-        input_hash = _canonical_payload_sha256("veritas/tool-input/v1", {"tool": tool, "args": args_payload})
+        input_hash = _canonical_payload_sha256("veritas/tool-input/v1", {"tool": tool, "args": committed_args})
         proc_hash = _canonical_payload_sha256("veritas/tool-precommit/v1", {"phase": "PRE_EXECUTION", "tool": tool})
 
         require_sigs = bool(self.require_signed_precommit or self._privkey is not None)
@@ -416,11 +485,15 @@ class VeritasToolGate:
         **kwargs: Any,
     ) -> Any:
         """Execute a synchronous tool behind the fail-closed pre-execution gate."""
-        payload = {"args": list(args), "kwargs": dict(kwargs)}
+        snap_pre_args = _snapshot_value(args, "args")
+        snap_pre_kwargs = _snapshot_value(kwargs, "kwargs")
+        exec_args = _snapshot_value(snap_pre_args, "args")
+        exec_kwargs = _snapshot_value(snap_pre_kwargs, "kwargs")
+        payload = {"args": list(snap_pre_args), "kwargs": dict(snap_pre_kwargs)}
         pre_step = self.precommit(tool_name, payload, hypothesis=hypothesis, falsifier=falsifier)
         try:
-            result = fn(*args, **kwargs)
-        except Exception as exc:
+            result = fn(*exec_args, **exec_kwargs)
+        except BaseException as exc:
             self._commit_outcome_sync(
                 tool_name,
                 pre_step,
@@ -429,8 +502,9 @@ class VeritasToolGate:
                 error_type=type(exc).__name__,
             )
             raise
-        self._commit_outcome_sync(tool_name, pre_step, result, ok=True)
-        return result
+        result_snap = _snapshot_value(result, "result")
+        self._commit_outcome_sync(tool_name, pre_step, result_snap, ok=True)
+        return result_snap
 
     async def call_tool_async(
         self,
@@ -442,7 +516,11 @@ class VeritasToolGate:
         **kwargs: Any,
     ) -> Any:
         """Execute an async tool (e.g. MCP / LangGraph handler) behind the pre-execution gate."""
-        payload = {"args": list(args), "kwargs": dict(kwargs)}
+        snap_pre_args = _snapshot_value(args, "args")
+        snap_pre_kwargs = _snapshot_value(kwargs, "kwargs")
+        exec_args = _snapshot_value(snap_pre_args, "args")
+        exec_kwargs = _snapshot_value(snap_pre_kwargs, "kwargs")
+        payload = {"args": list(snap_pre_args), "kwargs": dict(snap_pre_kwargs)}
         pre_step = await asyncio.to_thread(
             self.precommit,
             tool_name,
@@ -451,27 +529,24 @@ class VeritasToolGate:
             falsifier=falsifier,
         )
         try:
-            result = await fn(*args, **kwargs)
-        except asyncio.CancelledError as exc:
-            await self._commit_outcome_async(
-                tool_name,
-                pre_step,
-                {"cancelled": True, "exception": exc},
-                ok=False,
-                error_type="CancelledError",
+            result = await fn(*exec_args, **exec_kwargs)
+        except BaseException as exc:
+            is_cancel = isinstance(exc, asyncio.CancelledError)
+            err_payload = {"cancelled": True, "exception": exc} if is_cancel else exc
+            err_name = "CancelledError" if is_cancel else type(exc).__name__
+            await asyncio.shield(
+                self._commit_outcome_async(
+                    tool_name,
+                    pre_step,
+                    err_payload,
+                    ok=False,
+                    error_type=err_name,
+                )
             )
             raise
-        except Exception as exc:
-            await self._commit_outcome_async(
-                tool_name,
-                pre_step,
-                exc,
-                ok=False,
-                error_type=type(exc).__name__,
-            )
-            raise
-        await self._commit_outcome_async(tool_name, pre_step, result, ok=True)
-        return result
+        result_snap = _snapshot_value(result, "result")
+        await self._commit_outcome_async(tool_name, pre_step, result_snap, ok=True)
+        return result_snap
 
     def guard(
         self,
@@ -545,14 +620,17 @@ class VeritasToolGate:
             hypothesis_fn=hypothesis_fn,
         )(fn)
 
+    def _verify_locked(self) -> Tuple[bool, int, str]:
+        return verify_chain_jsonl(
+            self.chain_path,
+            require_signatures=bool(self.require_signed_precommit or self._privkey is not None),
+            expected_pubkey=self.signer_pubkey,
+        )
+
     def verify(self) -> Tuple[bool, int, str]:
         """Fail-closed audit of the persisted Flight Recorder JSONL chain."""
-        with self._lock:
-            return verify_chain_jsonl(
-                self.chain_path,
-                require_signatures=bool(self.require_signed_precommit or self._privkey is not None),
-                expected_pubkey=self.signer_pubkey,
-            )
+        with self._lock, _sidecar_file_lock(self.chain_path):
+            return self._verify_locked()
 
     def export_bundle(
         self,
@@ -563,8 +641,8 @@ class VeritasToolGate:
         sign_pqc_privkey: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """Build and write a two-layer signed `veritas_ai_bundle_v1` over the chain file."""
-        with self._lock:
-            ok, count, msg = self.verify()
+        with self._lock, _sidecar_file_lock(self.chain_path):
+            ok, count, msg = self._verify_locked()
             if not ok:
                 raise PreExecutionGateError(f"Refusing to export bundle for invalid chain: {msg}")
             bundle = build_ai_bundle(

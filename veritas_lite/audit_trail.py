@@ -9,13 +9,19 @@ Integrity and provenance trail only — not a regulatory compliance certificate.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from ._file_lock import _sidecar_file_lock
+from ._file_lock import (
+    _sidecar_file_lock,
+    open_append_no_symlink,
+    open_read_no_symlink,
+    reject_symlink_path,
+)
 from ._json_strict import strict_json_loads
 
 GENESIS_PREV_HASH = "0" * 64
@@ -267,7 +273,7 @@ class VeritasAuditTrail:
             for k, v in entry_data.items()
             if k not in ("entry_hash", "schnorr_signature", "signature")
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
     @classmethod
@@ -278,7 +284,7 @@ class VeritasAuditTrail:
             for k, v in entry_data.items()
             if k not in ("entry_hash", "schnorr_signature", "signature", "signer_pubkey", "scheme", "sig_scheme")
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
     @classmethod
@@ -330,9 +336,10 @@ class VeritasAuditTrail:
         expected_pubkey: Optional[str] = None,
     ) -> Dict[str, Any]:
         path = cls.ensure_dir(log_path)
+        reject_symlink_path(path)
         eff_require_sigs = bool(identity_signer) if require_signatures is None else bool(require_signatures)
         with _sidecar_file_lock(path):
-            with open(path, "a+b") as f:
+            with open_append_no_symlink(path) as f:
                 f.seek(0)
                 last_seq, prev_hash = cls._last_from_bytes(
                     f.read(),
@@ -343,17 +350,12 @@ class VeritasAuditTrail:
                     txid, seal_id, payload_hex, broadcast_method, event_type,
                     identity_signer, last_seq, prev_hash,
                 )
-                line = (json.dumps(entry_data, ensure_ascii=False) + "\n").encode("utf-8")
+                line = (json.dumps(entry_data, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
                 f.seek(0, os.SEEK_END)
                 f.write(line)
                 f.flush()
                 os.fsync(f.fileno())
 
-        if sys.platform != "win32":
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
         return entry_data
 
     @classmethod
@@ -366,6 +368,8 @@ class VeritasAuditTrail:
         strict: bool = False,
     ) -> AuditIntegrityResult:
         path = log_path or cls.DEFAULT_LOG_PATH
+        if os.path.islink(path):
+            return AuditIntegrityResult(False, 0, f"Refusing symlink audit trail file: {path}")
         if not os.path.isfile(path):
             return AuditIntegrityResult(False, 0, f"Audit trail file not found: {path}")
 
@@ -376,10 +380,11 @@ class VeritasAuditTrail:
         exp_pk = expected_pubkey.strip().lower() if expected_pubkey else None
 
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                raw_lines = f.readlines()
-        except UnicodeDecodeError as exc:
-            return AuditIntegrityResult(False, 0, f"Audit trail UTF-8 decode error: {exc}", entries_status)
+            with open_read_no_symlink(path) as bf:
+                with io.TextIOWrapper(bf, encoding="utf-8") as f:
+                    raw_lines = f.readlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            return AuditIntegrityResult(False, 0, f"Audit trail read/decode error: {exc}", entries_status)
 
         for lineno, raw_line in enumerate(raw_lines, start=1):
             line = raw_line.strip()

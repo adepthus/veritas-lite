@@ -159,7 +159,7 @@ def build_manifest(
 
 
 def manifest_bytes(manifest: Dict) -> bytes:
-    text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True)
+    text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
     if not text.endswith("\n"):
         text += "\n"
     return text.encode("utf-8")

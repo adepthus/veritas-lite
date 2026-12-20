@@ -55,6 +55,7 @@ STREAM_EPISTEMIC_NOTICE = (
 _LOWER_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _LOWER_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 MAX_CONSISTENCY_PROOF_LEN = 128
+MAX_STREAM_CHECKPOINTS = 10_000
 
 
 class StreamError(ValueError):
@@ -477,8 +478,13 @@ def verify_checkpoint(cp: Any, *, require_pqc: bool = False) -> Tuple[bool, List
         else:
             if not ok_bip:
                 errs.append("checkpoint BIP-340 Schnorr signature INVALID")
-        if not backend.verify(pqc_pk_b, msg_v2, pqc_sig_b):
-            errs.append("checkpoint SLH-DSA-SHA2-128s signature INVALID")
+        try:
+            ok_pqc = backend.verify(pqc_pk_b, msg_v2, pqc_sig_b)
+        except (ValueError, TypeError) as exc:
+            errs.append(f"checkpoint SLH-DSA-SHA2-128s verify error: {exc}")
+        else:
+            if not ok_pqc:
+                errs.append("checkpoint SLH-DSA-SHA2-128s signature INVALID")
         return (len(errs) == 0), errs
 
     return False, [f"checkpoint.scheme unsupported: {scheme!r}"]
@@ -510,6 +516,8 @@ def verify_stream(
         return False, ["stream.chunks must be a non-empty list"]
     if not isinstance(checkpoints, list) or not checkpoints:
         return False, ["stream.checkpoints must be a non-empty list"]
+    if len(checkpoints) > MAX_STREAM_CHECKPOINTS:
+        return False, [f"stream.checkpoints exceeds maximum cardinality ({MAX_STREAM_CHECKPOINTS})"]
     if payloads is not None and len(payloads) != len(chunks):
         errs.append(f"payload count mismatch: expected {len(chunks)}, got {len(payloads)}")
 
@@ -570,8 +578,9 @@ def verify_stream(
     else:
         stream_pqc_pubkey = None
     stream_scheme: Optional[str] = None
+    eff_require_pqc = bool(require_pqc or expected_pqc_pubkey is not None)
     for cidx, cp in enumerate(checkpoints):
-        ok_cp, cp_errs = verify_checkpoint(cp, require_pqc=require_pqc)
+        ok_cp, cp_errs = verify_checkpoint(cp, require_pqc=eff_require_pqc)
         if not ok_cp:
             errs.extend(f"checkpoints[{cidx}]: {e}" for e in cp_errs)
             continue
@@ -608,7 +617,12 @@ def verify_stream(
             elif cp_pqc_pk != stream_pqc_pubkey:
                 errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch")
         elif stream_pqc_pubkey is not None and cp_scheme == stream_scheme:
-            errs.append(f"checkpoints[{cidx}].pqc_pubkey mismatch (expected PQC checkpoint)")
+            from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+            errs.append(
+                f"checkpoints[{cidx}]: {PQC_REQUIRED_DOWNGRADE_REJECTED} — "
+                f"expected PQC checkpoint ({STREAM_CHECKPOINT_SCHEME_V2}), got {cp_scheme}"
+            )
 
         cseq = cp["seq"]
         if cseq <= last_cp_seq:
@@ -890,11 +904,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if out_dir:
                 os.makedirs(out_dir, exist_ok=True)
             with open(args.out, "w", encoding="utf-8") as fh:
-                json.dump(proof, fh, ensure_ascii=False, indent=2)
+                json.dump(proof, fh, ensure_ascii=False, indent=2, allow_nan=False)
                 fh.write("\n")
             print(f"EQUIVOCATION DETECTED ({proof['violation']}) -> {args.out}")
         else:
-            print(json.dumps(proof, ensure_ascii=False, indent=2))
+            print(json.dumps(proof, ensure_ascii=False, indent=2, allow_nan=False))
         return 3
 
     if args.subcmd == "verify-equivocation":

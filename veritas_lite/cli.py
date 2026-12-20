@@ -28,6 +28,7 @@ import sys
 from typing import Optional
 
 from . import __version__
+from ._file_lock import fsync_parent_dir
 from ._json_strict import strict_json_load_file
 from .crypto_core import (
     derive_veritas_signing_key,
@@ -158,6 +159,10 @@ def _cmd_verify(args) -> int:
         argv.extend(["--expected-pubkey", args.expected_pubkey])
     if getattr(args, "expected_pqc_pubkey", None) is not None:
         argv.extend(["--expected-pqc-pubkey", args.expected_pqc_pubkey])
+    for pk in getattr(args, "expected_verifier_pubkey", None) or ():
+        argv.extend(["--expected-verifier-pubkey", pk])
+    for pqc_pk in getattr(args, "expected_verifier_pqc_pubkey", None) or ():
+        argv.extend(["--expected-verifier-pqc-pubkey", pqc_pk])
     return verify_main(argv)
 
 
@@ -171,6 +176,10 @@ def _cmd_check(args) -> int:
         argv.extend(["--expected-pubkey", args.expected_pubkey])
     if getattr(args, "expected_pqc_pubkey", None) is not None:
         argv.extend(["--expected-pqc-pubkey", args.expected_pqc_pubkey])
+    for pk in getattr(args, "expected_verifier_pubkey", None) or ():
+        argv.extend(["--expected-verifier-pubkey", pk])
+    for pqc_pk in getattr(args, "expected_verifier_pqc_pubkey", None) or ():
+        argv.extend(["--expected-verifier-pqc-pubkey", pqc_pk])
     return check_main(argv)
 
 
@@ -197,6 +206,10 @@ def _cmd_gate(args) -> int:
         argv.extend(["--expected-pubkey", args.expected_pubkey])
     if getattr(args, "expected_pqc_pubkey", None) is not None:
         argv.extend(["--expected-pqc-pubkey", args.expected_pqc_pubkey])
+    for pk in getattr(args, "expected_verifier_pubkey", None) or ():
+        argv.extend(["--expected-verifier-pubkey", pk])
+    for pqc_pk in getattr(args, "expected_verifier_pqc_pubkey", None) or ():
+        argv.extend(["--expected-verifier-pqc-pubkey", pqc_pk])
     return gate_main(argv)
 
 
@@ -290,7 +303,7 @@ def _cmd_keygen(args) -> int:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             fd = os.open(tmp_path, flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(key_doc, handle, ensure_ascii=False, indent=2)
+                json.dump(key_doc, handle, ensure_ascii=False, indent=2, allow_nan=False)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -299,6 +312,7 @@ def _cmd_keygen(args) -> int:
             except OSError:
                 pass
             os.replace(tmp_path, out_abs)
+            fsync_parent_dir(out_abs)
         except OSError as exc:
             if tmp_path:
                 try:
@@ -321,7 +335,7 @@ def _cmd_keygen(args) -> int:
         }
         public_view["out"] = args.out
         if args.json:
-            print(json.dumps(public_view, ensure_ascii=False, indent=2))
+            print(json.dumps(public_view, ensure_ascii=False, indent=2, allow_nan=False))
         else:
             path_part = f" path={key_doc['path']}" if "path" in key_doc else ""
             pqc_part = f" pqc_pubkey={key_doc['pqc_pubkey']}" if "pqc_pubkey" in key_doc else ""
@@ -332,7 +346,7 @@ def _cmd_keygen(args) -> int:
         return 0
 
     if args.json:
-        print(json.dumps(key_doc, ensure_ascii=False, indent=2))
+        print(json.dumps(key_doc, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         if "path" in key_doc:
             print(f"path={key_doc['path']}")
@@ -367,14 +381,14 @@ def _cmd_batch(args) -> int:
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as handle:
-            json.dump(batch_doc, handle, ensure_ascii=False, indent=2)
+            json.dump(batch_doc, handle, ensure_ascii=False, indent=2, allow_nan=False)
             handle.write("\n")
         print(
             f"OK batch leaf_count={batch_doc['leaf_count']} "
             f"merkle_root={batch_doc['merkle_root_sha256']} -> {args.out}"
         )
     else:
-        print(json.dumps(batch_doc, ensure_ascii=False, indent=2))
+        print(json.dumps(batch_doc, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 
@@ -467,6 +481,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--require-pqc", action="store_true")
     verify.add_argument("--expected-pubkey", default=None, help="Pin publisher BIP-340 x-only pubkey (64 hex chars)")
     verify.add_argument("--expected-pqc-pubkey", default=None, help="Pin publisher SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars)")
+    verify.add_argument("--expected-verifier-pubkey", action="append", default=None, help="Pin allowlisted external verifier/challenger BIP-340 x-only pubkey (64 lowercase hex; repeatable/comma-separated)")
+    verify.add_argument("--expected-verifier-pqc-pubkey", action="append", default=None, help="Pin allowlisted external verifier/challenger SLH-DSA-SHA2-128s pubkey (64 lowercase hex; repeatable/comma-separated)")
     verify.set_defaults(func=_cmd_verify)
 
     check = sub.add_parser("check", help="Offline CHECK-V1 auditor (OK / FAIL)")
@@ -475,6 +491,8 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--require-pqc", action="store_true", help="Require hybrid veritas/bundle-sig/v2")
     check.add_argument("--expected-pubkey", default=None, help="Pin publisher BIP-340 x-only pubkey (64 hex chars)")
     check.add_argument("--expected-pqc-pubkey", default=None, help="Pin publisher SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars)")
+    check.add_argument("--expected-verifier-pubkey", action="append", default=None, help="Pin allowlisted external verifier/challenger BIP-340 x-only pubkey (64 lowercase hex; repeatable/comma-separated)")
+    check.add_argument("--expected-verifier-pqc-pubkey", action="append", default=None, help="Pin allowlisted external verifier/challenger SLH-DSA-SHA2-128s pubkey (64 lowercase hex; repeatable/comma-separated)")
     check.set_defaults(func=_cmd_check)
 
     receipt = sub.add_parser("receipt", help="Generate one-page Markdown Human Receipt")
@@ -492,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--require-pqc", action="store_true")
     gate.add_argument("--expected-pubkey", default=None, help="Pin publisher BIP-340 x-only pubkey (64 hex chars)")
     gate.add_argument("--expected-pqc-pubkey", default=None, help="Pin publisher SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars)")
+    gate.add_argument("--expected-verifier-pubkey", action="append", default=None, help="Pin allowlisted external verifier/challenger BIP-340 x-only pubkey (64 lowercase hex; repeatable/comma-separated)")
+    gate.add_argument("--expected-verifier-pqc-pubkey", action="append", default=None, help="Pin allowlisted external verifier/challenger SLH-DSA-SHA2-128s pubkey (64 lowercase hex; repeatable/comma-separated)")
     gate.set_defaults(func=_cmd_gate)
 
     batch = sub.add_parser("batch", help="Batch chain steps, bundles, or digests into a single RFC 6962 Merkle epoch")

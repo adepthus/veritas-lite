@@ -234,6 +234,8 @@ def compute_epistemic_mass(
     claimant_pubkeys: Optional[Sequence[str]] = None,
     bundle_digest: Optional[str] = None,
     content_sha256: Optional[str] = None,
+    claimant_pqc_pubkeys: Optional[Sequence[str]] = None,
+    require_pqc: bool = False,
 ) -> EpistemicMass:
     """Compute canonical two-component Epistemic Mass M_E = (M_irreversibility, M_verifiability)."""
     irrev_score, irrev_details = compute_irreversibility_mass(
@@ -254,6 +256,8 @@ def compute_epistemic_mass(
         claimant_pubkeys=claimant_pubkeys,
         bundle_digest=bundle_digest,
         content_sha256=content_sha256,
+        claimant_pqc_pubkeys=claimant_pqc_pubkeys,
+        require_pqc=require_pqc,
     )
     warning_unverified = v_state == VerifiabilityState.UNVERIFIED.value
     ev_dict = (

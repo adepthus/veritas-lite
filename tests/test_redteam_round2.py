@@ -131,11 +131,12 @@ def _attach_oracle_settlement(bundle: Dict[str, Any], signer_privkeys) -> Dict[s
         resolution_hash="bb" * 32,
         signer_privkeys=signer_privkeys,
     )
-    bundle["epistemic_mass"] = build_epistemic_mass_section(
-        confirmations_btc=6,
-        verifiability_state="SETTLED_BY_ORACLE",
-        verifiability_evidence=ev,
-    )
+    bundle["epistemic_mass"] = build_epistemic_mass_section(confirmations_btc=6)
+    bundle["epistemic_mass"]["m_verifiability"] = {
+        "state": "SETTLED_BY_ORACLE",
+        "notice": "forged oracle settlement",
+        **ev,
+    }
     return bundle
 
 
@@ -217,11 +218,21 @@ def test_rt1_anonymous_unsigned_settled_and_challenged_rejected(tmp_path: Path):
                 challenge_txid="cc" * 32,
             )
 
-        bundle["epistemic_mass"] = build_epistemic_mass_section(
+        # Builder without claimant_pubkey must demote fail-closed to UNVERIFIED
+        demoted_anon = build_epistemic_mass_section(
             confirmations_btc=6,
             verifiability_state=state,
             verifiability_evidence=ev,
         )
+        assert demoted_anon["m_verifiability"]["state"] == "UNVERIFIED"
+
+        # Forged anonymous bundle JSON carrying claimed SETTLED_*/CHALLENGED directly -> MUST FAIL CLOSED
+        bundle["epistemic_mass"] = build_epistemic_mass_section(confirmations_btc=6)
+        bundle["epistemic_mass"]["m_verifiability"] = {
+            "state": state,
+            "notice": "forged anonymous claim",
+            **ev,
+        }
 
         errs, _ = verify_bundle_dict(bundle)
         assert any("Anti-Self-Certification" in e for e in errs), f"{state}: expected Anti-Self-Certification, got {errs}"
@@ -261,6 +272,8 @@ def test_rt2_passenger_pubkeys_rejected_oracle_and_consensus(tmp_path: Path):
         confirmations_btc=6,
         verifiability_state="SETTLED_BY_ORACLE",
         verifiability_evidence=ev_oracle_bad,
+        claimant_pubkey=ATTACKER_PUB,
+        bundle_digest=b_digest,
     )
     assert demoted["m_verifiability"]["state"] == "UNVERIFIED"
 
@@ -269,7 +282,10 @@ def test_rt2_passenger_pubkeys_rejected_oracle_and_consensus(tmp_path: Path):
         confirmations_btc=6,
         verifiability_state="SETTLED_BY_ORACLE",
         verifiability_evidence=ev_oracle,
+        claimant_pubkey=ATTACKER_PUB,
+        bundle_digest=b_digest,
     )
+    assert b_oracle["epistemic_mass"]["m_verifiability"]["state"] == "SETTLED_BY_ORACLE"
     b_oracle["epistemic_mass"]["m_verifiability"]["verifier_pubkeys"] = [VERIFIER_1_PUB, VERIFIER_2_PUB, DUMMY_PUB]
     errs, _ = verify_bundle_dict(b_oracle)
     assert any("passenger" in e.lower() or "missing" in e.lower() for e in errs), f"Expected passenger rejection: {errs}"
@@ -289,7 +305,10 @@ def test_rt2_passenger_pubkeys_rejected_oracle_and_consensus(tmp_path: Path):
         confirmations_btc=6,
         verifiability_state="SETTLED_BY_CONSENSUS",
         verifiability_evidence=ev_cons,
+        claimant_pubkey=ATTACKER_PUB,
+        bundle_digest=b_digest_c,
     )
+    assert b_cons["epistemic_mass"]["m_verifiability"]["state"] == "SETTLED_BY_CONSENSUS"
     b_cons["epistemic_mass"]["m_verifiability"]["quorum_pubkeys"] = [VERIFIER_1_PUB, VERIFIER_2_PUB, DUMMY_PUB]
     errs_c, _ = verify_bundle_dict(b_cons)
     assert any("passenger" in e.lower() or "missing" in e.lower() for e in errs_c), f"Expected quorum passenger rejection: {errs_c}"
@@ -314,7 +333,10 @@ def test_rt3_window_blocks_bound_in_quorum_sigs_and_control_chars_rejected(tmp_p
         confirmations_btc=6,
         verifiability_state="SETTLED_BY_CONSENSUS",
         verifiability_evidence=ev,
+        claimant_pubkey=ATTACKER_PUB,
+        bundle_digest=b_digest,
     )
+    assert bundle["epistemic_mass"]["m_verifiability"]["state"] == "SETTLED_BY_CONSENSUS"
     errs_ok, _ = verify_bundle_dict(bundle)
     assert errs_ok == []
 

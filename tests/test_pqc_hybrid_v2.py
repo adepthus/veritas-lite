@@ -340,9 +340,16 @@ def test_strict_encoding_and_cli_require_pqc(tmp_path):
     errs_u, _ = verify_bundle_dict(bad_upper, require_pqc=True)
     assert any("lowercase hex" in e for e in errs_u)
 
-    # Whitespace inside pqc_sig -> fail before backend
+    # Wrong-length pqc_sig (including appended newline) -> fail length check before whitespace/ASCII check
+    bad_len = copy.deepcopy(valid_v2)
+    bad_len["signatures"]["pqc_sig"] = bad_len["signatures"]["pqc_sig"] + "\n"
+    errs_len, _ = verify_bundle_dict(bad_len, require_pqc=True)
+    assert any("length must be" in e for e in errs_len)
+
+    # Exact PQC_SIG_B64_LEN with embedded whitespace -> fail whitespace check before backend
     bad_ws = copy.deepcopy(valid_v2)
-    bad_ws["signatures"]["pqc_sig"] = bad_ws["signatures"]["pqc_sig"] + "\n"
+    bad_ws["signatures"]["pqc_sig"] = " " + bad_ws["signatures"]["pqc_sig"][:-1]
+    assert len(bad_ws["signatures"]["pqc_sig"]) == pqc_core.PQC_SIG_B64_LEN
     errs_w, _ = verify_bundle_dict(bad_ws, require_pqc=True)
     assert any("whitespace" in e for e in errs_w)
 

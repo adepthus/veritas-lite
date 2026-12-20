@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence
 SCHEMA = "veritas_ai_bundle_v1"
 BUNDLE_SIG_SCHEME_V1 = "veritas/bundle-sig/v1"
 BUNDLE_SIG_SCHEME_V2 = "veritas/bundle-sig/v2"
+MAX_BUNDLE_SIGNATURES = 64
 AUTHOR_COMMITMENT_FIELDS = (
     "schema",
     "created_at",
@@ -179,6 +180,7 @@ def build_epistemic_mass_section(
         claimant_pubkey=claimant_pubkey,
         bundle_digest=bundle_digest,
         content_sha256=content_sha256,
+        claimant_pqc_pubkeys=claimant_pqc_pubkeys,
     )
     return _enforce_builder_pqc_verifiability(
         em.to_dict(),
@@ -234,6 +236,8 @@ def build_ai_bundle(
         if signatures is None
         else (dict(signatures) if isinstance(signatures, dict) else list(signatures))
     )
+    if isinstance(eff_sigs, list) and len(eff_sigs) > MAX_BUNDLE_SIGNATURES:
+        raise ValueError(f"signatures list exceeds maximum of {MAX_BUNDLE_SIGNATURES} entries")
     signer_pub_hex: Optional[str] = None
 
     if sign_privkey is not None and sha:
@@ -390,7 +394,7 @@ def write_ai_bundle(bundle: Dict[str, Any], out_path: str) -> str:
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(bundle, f, ensure_ascii=False, indent=2)
+        json.dump(bundle, f, ensure_ascii=False, indent=2, allow_nan=False)
         f.write("\n")
     return out_path
 
@@ -417,4 +421,7 @@ def validate_ai_bundle_structure(bundle: Dict[str, Any]) -> List[str]:
         errs.append("seal must be a JSON object")
     if bundle.get("l1") is not None and not isinstance(bundle.get("l1"), dict):
         errs.append("l1 must be a JSON object")
+    sigs = bundle.get("signatures")
+    if isinstance(sigs, list) and len(sigs) > MAX_BUNDLE_SIGNATURES:
+        errs.append(f"signatures list exceeds maximum of {MAX_BUNDLE_SIGNATURES} entries")
     return errs

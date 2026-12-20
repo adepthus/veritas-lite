@@ -27,7 +27,12 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ._file_lock import _sidecar_file_lock
+from ._file_lock import (
+    _sidecar_file_lock,
+    open_append_no_symlink,
+    open_read_no_symlink,
+    reject_symlink_path,
+)
 from ._json_strict import strict_json_loads
 
 GENESIS_PARENT_HASH = "0" * 64
@@ -190,6 +195,7 @@ def canonical_seal_bytes(
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
+        allow_nan=False,
     ).encode("utf-8")
 
 
@@ -447,9 +453,10 @@ def _parse_jsonl_bytes(raw: bytes) -> List[IterationStep]:
 
 def load_chain_jsonl(path: str) -> List[IterationStep]:
     """Load an Agent Flight Recorder JSONL file into IterationStep records."""
+    reject_symlink_path(path)
     if not os.path.exists(path):
         return []
-    with open(path, "rb") as f:
+    with open_read_no_symlink(path) as f:
         return _parse_jsonl_bytes(f.read())
 
 
@@ -471,13 +478,14 @@ def append_step_jsonl(
     When `require_signatures` is omitted (`None`), it defaults to `bool(privkey)`.
     Uses a sidecar `<path>.lock` lock file so concurrent readers on Windows are never blocked.
     """
+    reject_symlink_path(path)
     parent_dir = os.path.dirname(os.path.abspath(path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     eff_require_signatures = bool(privkey) if require_signatures is None else bool(require_signatures)
 
     with _sidecar_file_lock(path):
-        with open(path, "a+b") as f:
+        with open_append_no_symlink(path) as f:
             f.seek(0)
             existing = _parse_jsonl_bytes(f.read())
             if existing and not verify_chain(
@@ -498,17 +506,12 @@ def append_step_jsonl(
                 privkey=privkey,
                 recorded_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
-            line = (json.dumps(step.to_record(), ensure_ascii=False) + "\n").encode("utf-8")
+            line = (json.dumps(step.to_record(), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
             f.seek(0, os.SEEK_END)
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
 
-    if sys.platform != "win32":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
     return step
 
 
@@ -522,6 +525,8 @@ def verify_chain_jsonl(
 
     Returns (is_valid, step_count, message).
     """
+    if os.path.islink(path):
+        return False, 0, f"Refusing symlink chain file: {path}"
     if not os.path.isfile(path):
         return False, 0, f"Chain file not found: {path}"
     try:

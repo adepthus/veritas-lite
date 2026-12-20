@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .constants import (
     CHALLENGE_ATTESTATION_SCHEME,
+    MAX_COUNTER_SEAL_ID_LEN,
+    MAX_VERIFIER_PUBKEYS,
     MIN_CONSENSUS_WINDOW_BLOCKS,
     SETTLED_VERIFIABILITY_STATES,
     SETTLEMENT_ATTESTATION_SCHEME,
@@ -28,7 +30,7 @@ def canonical_challenge_message(target_digest: str, challenge_ref: str) -> bytes
         "target_digest": str(target_digest or "").strip().lower(),
         "challenge_ref": str(challenge_ref or "").strip(),
     }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
     return f"{CHALLENGE_ATTESTATION_SCHEME}\n{body}".encode("utf-8")
 
 
@@ -59,7 +61,7 @@ def canonical_settlement_message(
         "resolution_hash": str(resolution_hash or "").strip().lower(),
         "window_blocks": eff_window,
     }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
     return f"{SETTLEMENT_ATTESTATION_SCHEME}\n{body}".encode("utf-8")
 
 
@@ -83,6 +85,8 @@ def sign_challenge_evidence(
     ref = str(challenge_txid or counter_seal_id or "").strip()
     if not ref:
         raise ValueError("challenge_txid or counter_seal_id is required")
+    if len(ref) > MAX_COUNTER_SEAL_ID_LEN or len(str(counter_seal_id or "").strip()) > MAX_COUNTER_SEAL_ID_LEN:
+        raise ValueError(f"challenge_txid/counter_seal_id exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
     target = str(bundle_digest or content_sha256 or "").strip().lower()
     if not _is_hex64(target):
         raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
@@ -128,11 +132,15 @@ def sign_settlement_evidence(
         raise ValueError(f"Unsupported settlement state: {st!r}")
     if _has_control_chars(evidence_ref):
         raise ValueError("evidence_ref must not contain control characters")
+    if len(str(evidence_ref or "").strip()) > MAX_COUNTER_SEAL_ID_LEN:
+        raise ValueError(f"evidence_ref exceeds maximum length {MAX_COUNTER_SEAL_ID_LEN}")
     target = str(bundle_digest or content_sha256 or "").strip().lower()
     if not _is_hex64(target):
         raise ValueError("bundle_digest (or standalone content_sha256) must be a 64-char hex digest")
     if not signer_privkeys:
         raise ValueError("At least one independent signer private key is required")
+    if len(signer_privkeys) > MAX_VERIFIER_PUBKEYS:
+        raise ValueError(f"signer_privkeys exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})")
 
     eff_window: Optional[int] = None
     if st == VerifiabilityState.SETTLED_BY_CONSENSUS.value:
@@ -175,6 +183,92 @@ def sign_settlement_evidence(
     }
 
 
+def _partition_independent_pubkeys(
+    raw_pks: Sequence[Any],
+    *,
+    field_name: str,
+    state: str,
+    claimant_pks: Set[str],
+    errs: List[str],
+) -> Tuple[List[str], bool]:
+    """Validate 64-hex pubkeys and enforce Anti-Self-Certification against claimant_pks."""
+    if len(raw_pks) > MAX_VERIFIER_PUBKEYS:
+        errs.append(f"epistemic_mass.m_verifiability: {field_name} exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})")
+        return [], False
+    valid_pks: List[str] = []
+    for pk in raw_pks:
+        if not _is_hex64(pk):
+            errs.append(f"epistemic_mass.m_verifiability: invalid {field_name} entry ({pk!r}); expected 64-hex")
+        else:
+            valid_pks.append(str(pk).strip().lower())
+    unique_all = list(dict.fromkeys(valid_pks))
+    self_certified_pks = [pk for pk in unique_all if pk in claimant_pks]
+    independent = [pk for pk in unique_all if pk not in claimant_pks]
+    if self_certified_pks:
+        errs.append(
+            f"epistemic_mass.m_verifiability: Anti-Self-Certification violation — "
+            f"claimant pubkey cannot appear in {field_name} for {state}"
+        )
+    return independent, bool(self_certified_pks)
+
+
+def _build_attestation_challenge_msg(
+    ev: Dict[str, Any], eff_target_digest: str, ref: str, challenger_pk: str
+) -> bytes:
+    raw_scheme = ev.get("attestation_scheme")
+    att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
+    if att_scheme == "veritas/challenge/v2":
+        from ..pqc_core import canonical_challenge_message_v2
+
+        return canonical_challenge_message_v2(
+            eff_target_digest,
+            ref,
+            challenger_pubkey=challenger_pk,
+            challenger_pqc_pubkey=str(ev.get("challenger_pqc_pubkey") or "").strip(),
+            pqc_alg=str(ev.get("pqc_alg") or "").strip(),
+        )
+    return canonical_challenge_message(eff_target_digest, ref)
+
+
+def _build_attestation_settlement_msg(
+    ev: Dict[str, Any],
+    *,
+    state: str,
+    eff_target_digest: str,
+    mechanism: str,
+    evidence_ref: str,
+    res_hash: str,
+    independent: Sequence[str],
+    pqc_field: str,
+    window_blocks: Optional[int] = None,
+) -> bytes:
+    raw_scheme = ev.get("attestation_scheme")
+    att_scheme = raw_scheme.strip() if isinstance(raw_scheme, str) else ""
+    if att_scheme == "veritas/settle/v2":
+        from ..pqc_core import canonical_settlement_message_v2
+
+        raw_pqc = ev.get(pqc_field)
+        pqc_pks = (
+            [str(pk).strip() for pk in raw_pqc if isinstance(pk, str)]
+            if isinstance(raw_pqc, (list, tuple))
+            else []
+        )
+        return canonical_settlement_message_v2(
+            state,
+            eff_target_digest,
+            mechanism,
+            evidence_ref,
+            res_hash,
+            window_blocks=window_blocks,
+            signer_pubkeys=independent,
+            pqc_signer_pubkeys=pqc_pks,
+            pqc_alg=str(ev.get("pqc_alg") or "").strip(),
+        )
+    return canonical_settlement_message(
+        state, eff_target_digest, mechanism, evidence_ref, res_hash, window_blocks=window_blocks
+    )
+
+
 def _verify_independent_sigs(
     *,
     independent_pks: List[str],
@@ -191,6 +285,11 @@ def _verify_independent_sigs(
         errs.append(
             f"epistemic_mass.m_verifiability: cryptographic attestation requires '{field_name}' "
             f"mapping independent pubkeys to valid 128-hex BIP-340 Schnorr signatures"
+        )
+        return errs
+    if len(raw_sigs) > MAX_VERIFIER_PUBKEYS:
+        errs.append(
+            f"epistemic_mass.m_verifiability: '{field_name}' exceeds maximum cardinality ({MAX_VERIFIER_PUBKEYS})"
         )
         return errs
 

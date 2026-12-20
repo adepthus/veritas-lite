@@ -20,7 +20,7 @@ import math
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from ._json_strict import strict_json_load_file
 from .crypto_core import verify_schnorr
@@ -33,6 +33,7 @@ from .veritas_ai_bundle import (
 )
 from .veritas_ai_verify import (
     _collect_claimant_pqc_pubkeys,
+    _normalize_expected_verifier_keys,
     _signature_entries,
     resolve_identity_pubkey,
     validate_epistemic_mass_section,
@@ -196,7 +197,7 @@ def _self_certified(doc: Doc) -> bool:
     return False
 
 
-def _mass(doc: Doc, *, require_pqc: bool = False) -> Reason:
+def _mass_structure(doc: Doc) -> Reason:
     if _scalar_truth(doc):
         return "SCALAR_TRUTH"
     if "epistemic_mass" not in doc or doc.get("epistemic_mass") is None:
@@ -222,8 +223,16 @@ def _mass(doc: Doc, *, require_pqc: bool = False) -> Reason:
         return "SCHEMA"
     if state == "UNVERIFIED" and UNVERIFIED_NOTICE not in str(verif.get("notice") or ""):
         return "SCHEMA"
+    return None
+
+
+def _mass(doc: Doc, *, require_pqc: bool = False) -> Reason:
+    struct_reason = _mass_structure(doc)
+    if struct_reason:
+        return struct_reason
     if _self_certified(doc):
         return "SELF_CERTIFIED"
+    em = doc["epistemic_mass"]
     ident = doc.get("identity") if isinstance(doc.get("identity"), dict) else None
     claimant_pks, _ = _collect_claimant_pubkeys(doc)
     c_sha = _hex64(doc.get("content_sha256"))
@@ -404,7 +413,11 @@ def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> R
             return "SIGNATURE"
         if not ok_bip:
             return "SIGNATURE"
-        return None if backend.verify(pqc_pk_b, msg_v2, pqc_sig_b) else "SIGNATURE"
+        try:
+            ok_pqc = bool(backend.verify(pqc_pk_b, msg_v2, pqc_sig_b))
+        except (ValueError, TypeError):
+            return "SIGNATURE"
+        return None if ok_pqc else "SIGNATURE"
 
     if scheme == BUNDLE_SIG_SCHEME_V1:
         if require_pqc:
@@ -440,6 +453,8 @@ def check_document(
     require_pqc: bool = False,
     expected_pubkey: Optional[str] = None,
     expected_pqc_pubkey: Optional[str] = None,
+    expected_verifier_pubkeys: Optional[Union[Sequence[str], str]] = None,
+    expected_verifier_pqc_pubkeys: Optional[Union[Sequence[str], str]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Return (True, None) on pass or (False, reason_token) on fail."""
     if expected_pubkey is not None:
@@ -451,42 +466,93 @@ def check_document(
         _, pin_err = validate_pqc_pubkey_hex(expected_pqc_pubkey)
         if pin_err:
             return False, "USAGE"
+    allow_bip, bip_pin_errs = _normalize_expected_verifier_keys(
+        expected_verifier_pubkeys, field_name="expected_verifier_pubkeys"
+    )
+    if bip_pin_errs:
+        return False, "USAGE"
+    allow_pqc, pqc_pin_errs = _normalize_expected_verifier_keys(
+        expected_verifier_pqc_pubkeys, field_name="expected_verifier_pqc_pubkeys"
+    )
+    if pqc_pin_errs:
+        return False, "USAGE"
+
     if not isinstance(doc, dict):
         return False, "SCHEMA"
     if doc.get("identity") is not None and not isinstance(doc.get("identity"), dict):
         return False, "SCHEMA"
-    eff_require_pqc = bool(require_pqc or expected_pqc_pubkey is not None)
     reason = _identify(doc)
     if reason:
         return False, reason
-    reason = _mass(doc, require_pqc=eff_require_pqc)
+    reason = _mass_structure(doc)
     if reason:
         return False, reason
     fields = _seal_block(doc)
     if isinstance(fields, str):
         return False, fields
-    reason = _hashes(doc, fields)
-    if reason:
-        return False, reason
-    reason = _seal_id(fields)
-    if reason:
-        return False, reason
     reason = _l1(doc)
     if reason:
         return False, reason
-    reason = _signature(doc, fields["sha"], require_pqc=eff_require_pqc)
-    if reason:
-        return False, reason
+    try:
+        compute_bundle_digest(doc)
+    except (ValueError, TypeError):
+        return False, "SCHEMA"
+
+    if _self_certified(doc):
+        return False, "SELF_CERTIFIED"
+    if allow_bip is not None:
+        claimant_pks, _ = _collect_claimant_pubkeys(doc)
+        if any(pk in claimant_pks for pk in allow_bip):
+            return False, "SELF_CERTIFIED"
+    if allow_pqc is not None:
+        claimant_pqc_pks, _ = _collect_claimant_pqc_pubkeys(doc)
+        claimant_pqc_set = set(claimant_pqc_pks)
+        if any(pk in claimant_pqc_set for pk in allow_pqc):
+            return False, "SELF_CERTIFIED"
+
+    eff_require_pqc = bool(
+        require_pqc
+        or expected_pqc_pubkey is not None
+        or expected_verifier_pqc_pubkeys is not None
+    )
+    mass_reason = _mass(doc, require_pqc=eff_require_pqc)
+    if mass_reason and mass_reason != "SIGNATURE":
+        return False, mass_reason
+    if mass_reason is None:
+        reason = _hashes(doc, fields)
+        if reason:
+            return False, reason
+        reason = _seal_id(fields)
+        if reason:
+            return False, reason
+    sig_reason = _signature(doc, fields["sha"], require_pqc=eff_require_pqc)
+    if sig_reason == "PQC_REQUIRED_DOWNGRADE_REJECTED":
+        return False, sig_reason
     pin_errs = verify_bundle_key_pins(
         doc,
         expected_pubkey=expected_pubkey,
         expected_pqc_pubkey=expected_pqc_pubkey,
+        expected_verifier_pubkeys=expected_verifier_pubkeys,
+        expected_verifier_pqc_pubkeys=expected_verifier_pqc_pubkeys,
     )
     if pin_errs:
         if any("PQC_REQUIRED_DOWNGRADE_REJECTED" in e for e in pin_errs):
             return False, "PQC_REQUIRED_DOWNGRADE_REJECTED"
-        if any("expected_pubkey must be" in e or "expected_pqc_pubkey invalid" in e for e in pin_errs):
+        if any("Anti-Self-Certification" in e for e in pin_errs):
+            return False, "SELF_CERTIFIED"
+        if any(
+            "expected_pubkey must be" in e
+            or "expected_pqc_pubkey invalid" in e
+            or "expected_verifier_pubkeys invalid" in e
+            or "expected_verifier_pqc_pubkeys invalid" in e
+            for e in pin_errs
+        ):
             return False, "USAGE"
+    if mass_reason:
+        return False, mass_reason
+    if sig_reason:
+        return False, sig_reason
+    if pin_errs:
         return False, "SIGNATURE"
     return True, None
 
@@ -497,6 +563,8 @@ def check_file(
     require_pqc: bool = False,
     expected_pubkey: Optional[str] = None,
     expected_pqc_pubkey: Optional[str] = None,
+    expected_verifier_pubkeys: Optional[Union[Sequence[str], str]] = None,
+    expected_verifier_pqc_pubkeys: Optional[Union[Sequence[str], str]] = None,
 ) -> Tuple[bool, Optional[str]]:
     if not os.path.isfile(path):
         return False, "USAGE"
@@ -509,6 +577,8 @@ def check_file(
         require_pqc=require_pqc,
         expected_pubkey=expected_pubkey,
         expected_pqc_pubkey=expected_pqc_pubkey,
+        expected_verifier_pubkeys=expected_verifier_pubkeys,
+        expected_verifier_pqc_pubkeys=expected_verifier_pqc_pubkeys,
     )
 
 
@@ -518,6 +588,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     require_pqc = False
     expected_pubkey: Optional[str] = None
     expected_pqc_pubkey: Optional[str] = None
+    expected_verifier_pubkeys: Optional[List[str]] = None
+    expected_verifier_pqc_pubkeys: Optional[List[str]] = None
     seen_expected_pubkey = False
     seen_expected_pqc_pubkey = False
     usage_error = False
@@ -560,6 +632,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 seen_expected_pqc_pubkey = True
                 expected_pqc_pubkey = tok.split("=", 1)[1]
+        elif tok == "--expected-verifier-pubkey":
+            if i + 1 >= len(raw_args):
+                usage_error = True
+            else:
+                i += 1
+                if expected_verifier_pubkeys is None:
+                    expected_verifier_pubkeys = []
+                expected_verifier_pubkeys.append(raw_args[i])
+        elif tok.startswith("--expected-verifier-pubkey="):
+            if expected_verifier_pubkeys is None:
+                expected_verifier_pubkeys = []
+            expected_verifier_pubkeys.append(tok.split("=", 1)[1])
+        elif tok == "--expected-verifier-pqc-pubkey":
+            if i + 1 >= len(raw_args):
+                usage_error = True
+            else:
+                i += 1
+                if expected_verifier_pqc_pubkeys is None:
+                    expected_verifier_pqc_pubkeys = []
+                expected_verifier_pqc_pubkeys.append(raw_args[i])
+        elif tok.startswith("--expected-verifier-pqc-pubkey="):
+            if expected_verifier_pqc_pubkeys is None:
+                expected_verifier_pqc_pubkeys = []
+            expected_verifier_pqc_pubkeys.append(tok.split("=", 1)[1])
         else:
             positional.append(tok)
         i += 1
@@ -577,6 +673,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         require_pqc=require_pqc,
         expected_pubkey=expected_pubkey,
         expected_pqc_pubkey=expected_pqc_pubkey,
+        expected_verifier_pubkeys=expected_verifier_pubkeys,
+        expected_verifier_pqc_pubkeys=expected_verifier_pqc_pubkeys,
     )
     if ok:
         _out(ok_token)

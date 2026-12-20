@@ -8,12 +8,14 @@ Built purely on Lean 4 core (`leanprover/lean4:v4.16.0` in `lean-toolchain`) wit
 
 ## Honest Scope & Verification Boundary
 
-These proofs establish mathematical invariants of the **abstract protocol state machine**. They do **not** verify:
-- the CPython interpreter, C extensions, or `embit` / `secp256k1` bindings,
-- JSON parsing and OS filesystem durability (`fsync` hardware guarantees),
-- side-channel resistance in concrete key/signing implementations.
+These proofs establish mathematical invariants of the **abstract v1 protocol state machine** (`Primitives.lean`, `CheckV1.lean`, `ToolGate.lean`, `StreamV1.lean`, `AxiomCheck.lean`). They do **not** formalize or verify:
+- **`v1.2.2` hybrid `v2` preimage & cardinality details:** `veritas/challenge/v2` and `veritas/settle/v2` canonical JSON bindings of `challenger_pubkey`/`signer_pubkeys`, `*_pqc_pubkey(s)`, and `pqc_alg`, nor fail-closed cardinality/length caps (`MAX_BUNDLE_SIGNATURES`, `MAX_VERIFIER_PUBKEYS`, `MAX_STREAM_CHECKPOINTS`, `MAX_COUNTER_SEAL_ID_LEN`);
+- **Full CLI & caller allowlist pinning:** CLI argument parsing, repeatable/comma-separated `--expected-verifier-pubkey` / `--expected-verifier-pqc-pubkey` allowlists, and `expected_pqc_pubkey` -> `require_pqc=True` pin promotion;
+- **Strict JSON parsing & canonicalization:** `16 MiB` size bounds, nesting depth `<= 64`, rejection of non-finite floats / `-0.0` / lone UTF-16 surrogates / duplicate keys, and float avoidance in signed preimages;
+- **Runtime TOCTOU & OS filesystem durability:** in-memory deep-copy snapshotting in `VeritasToolGate`, symlink (`islink`/`O_NOFOLLOW`) rejection, sidecar `.lock` exclusion, `BaseException` / `asyncio.shield` outcome commits, and `fsync` / POSIX parent-directory `fsync` guarantees;
+- **Runtime & native cryptographic bindings:** the CPython interpreter (including lack of deterministic RAM zeroization for immutable `bytes`), `embit` / prebuilt `libsecp256k1` (`ctypes_secp256k1` enforcement, `0 < x < p`, `aux_rand=None`), `pqcrypto` / `pycryptodome` FFI, or side-channel resistance in concrete key/signing implementations.
 
-Concrete boundary equivalence is enforced separately via deterministic golden test vectors (`test_vectors/check_v1/`, `test_vectors/check_v1_pqc/`, `test_vectors/stream_v1/`), adversarial red-team suites (`tests/test_redteam_*.py`), and contract tests (`tests/test_public_api_contract.py`).
+Concrete boundary equivalence for all runtime, CLI, JSON, and `v2` hybrid behaviors is enforced separately via deterministic golden test vectors (`test_vectors/check_v1/`, `test_vectors/check_v1_pqc/`, `test_vectors/stream_v1/`), adversarial regression suites (`tests/test_redteam_*.py`, `tests/test_*.py`), and contract tests (`tests/test_public_api_contract.py`).
 
 ---
 

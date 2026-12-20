@@ -50,6 +50,18 @@ def main(argv=None) -> int:
         default=None,
         help="Pin publisher NIST FIPS 205 SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars; implies v2)",
     )
+    parser.add_argument(
+        "--expected-verifier-pubkey",
+        action="append",
+        default=None,
+        help="Pin allowlisted external verifier/challenger BIP-340 x-only pubkey (64 lowercase hex; repeatable/comma-separated)",
+    )
+    parser.add_argument(
+        "--expected-verifier-pqc-pubkey",
+        action="append",
+        default=None,
+        help="Pin allowlisted external verifier/challenger SLH-DSA-SHA2-128s pubkey (64 lowercase hex; repeatable/comma-separated; implies v2)",
+    )
     args = parser.parse_args(argv)
 
     bundle = Path(args.bundle)
@@ -76,6 +88,10 @@ def main(argv=None) -> int:
         vargs.extend(["--expected-pubkey", args.expected_pubkey])
     if args.expected_pqc_pubkey is not None:
         vargs.extend(["--expected-pqc-pubkey", args.expected_pqc_pubkey])
+    for pk in args.expected_verifier_pubkey or ():
+        vargs.extend(["--expected-verifier-pubkey", pk])
+    for pqc_pk in args.expected_verifier_pqc_pubkey or ():
+        vargs.extend(["--expected-verifier-pqc-pubkey", pqc_pk])
 
     code = verify_main(vargs)
     if code == 0:

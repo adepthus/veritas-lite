@@ -32,12 +32,13 @@ import json
 import math
 import re
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from ._json_strict import strict_json_load_file
 from .veritas_ai_bundle import (
     BUNDLE_SIG_SCHEME_V1,
     BUNDLE_SIG_SCHEME_V2,
+    MAX_BUNDLE_SIGNATURES,
     SCHEMA,
     canonical_bundle_signing_bytes,
     canonical_bundle_signing_bytes_v2,
@@ -546,6 +547,177 @@ def _collect_claimant_pqc_pubkeys(
     return sorted(pqc_set), errs
 
 
+def _normalize_expected_verifier_keys(
+    raw: Union[Sequence[str], str, None],
+    *,
+    field_name: str,
+) -> Tuple[Optional[Tuple[str, ...]], List[str]]:
+    """Normalize opt-in verifier allowlist pins (strict lowercase 64-hex, no whitespace stripping)."""
+    if raw is None:
+        return None, []
+    tokens: List[str] = []
+    if isinstance(raw, str):
+        parts = raw.split(",")
+        if not parts:
+            return None, [f"{field_name} invalid: must not be empty"]
+        tokens.extend(parts)
+    elif isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Sequence):
+        return None, [f"{field_name} invalid: must be a string or sequence of 64-char lowercase hex keys"]
+    else:
+        if len(raw) == 0:
+            return None, [f"{field_name} invalid: sequence must not be empty"]
+        for item in raw:
+            if not isinstance(item, str):
+                return None, [f"{field_name} invalid: entries must be strings"]
+            tokens.extend(item.split(","))
+
+    if not tokens:
+        return None, [f"{field_name} invalid: must contain at least one 64-char lowercase hex key"]
+    for tok in tokens:
+        if not _LOWER_HEX64.fullmatch(tok):
+            return None, [
+                f"{field_name} invalid: each key must be strictly 64 lowercase hex characters (got {tok!r})"
+            ]
+    return tuple(dict.fromkeys(tokens)), []
+
+
+def _verify_verifier_pins(
+    bundle: Dict[str, Any],
+    *,
+    claimant_pks: Sequence[str],
+    claimant_pqc_pks: Sequence[str],
+    expected_verifier_pubkeys: Optional[Union[Sequence[str], str]] = None,
+    expected_verifier_pqc_pubkeys: Optional[Union[Sequence[str], str]] = None,
+) -> List[str]:
+    """Enforce opt-in external verifier/challenger allowlist pins and Anti-Self-Certification."""
+    errs: List[str] = []
+    allow_bip, bip_errs = _normalize_expected_verifier_keys(
+        expected_verifier_pubkeys, field_name="expected_verifier_pubkeys"
+    )
+    allow_pqc, pqc_errs = _normalize_expected_verifier_keys(
+        expected_verifier_pqc_pubkeys, field_name="expected_verifier_pqc_pubkeys"
+    )
+    errs.extend(bip_errs)
+    errs.extend(pqc_errs)
+    if allow_bip is None and allow_pqc is None:
+        return errs
+
+    claimant_set = {pk.lower() for pk in claimant_pks if isinstance(pk, str)}
+    claimant_pqc_set = {pk for pk in claimant_pqc_pks if isinstance(pk, str)}
+
+    if allow_bip is not None:
+        if any(pk in claimant_set for pk in allow_bip):
+            errs.append(
+                "Anti-Self-Certification violation: expected_verifier_pubkeys overlaps claimant pubkey(s)"
+            )
+    if allow_pqc is not None:
+        if any(pk in claimant_pqc_set for pk in allow_pqc):
+            errs.append(
+                "Anti-Self-Certification violation: expected_verifier_pqc_pubkeys overlaps claimant PQC pubkey(s)"
+            )
+
+    em = bundle.get("epistemic_mass")
+    verif = em.get("m_verifiability") if isinstance(em, dict) else None
+    if not isinstance(em, dict) or not isinstance(verif, dict):
+        if allow_pqc is not None:
+            from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+            errs.append(
+                f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: expected_verifier_pqc_pubkeys pin requires "
+                "canonical hybrid v2 epistemic_mass.m_verifiability"
+            )
+        if allow_bip is not None:
+            errs.append("expected_verifier_pubkeys pin failed: missing epistemic_mass.m_verifiability")
+        return errs
+
+    state = str(verif.get("state") or "").strip().upper()
+    if state not in ("CHALLENGED", "SETTLED_BY_ORACLE", "SETTLED_BY_CONSENSUS"):
+        if allow_pqc is not None:
+            from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
+            errs.append(
+                f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: expected_verifier_pqc_pubkeys pin requires "
+                f"external v2 CHALLENGED/SETTLED_* attestation (got {state or 'UNVERIFIED'})"
+            )
+        if allow_bip is not None:
+            errs.append(
+                f"expected_verifier_pubkeys pin failed: m_verifiability.state={state or 'MISSING'} "
+                "is not externally attested"
+            )
+        return errs
+
+    if allow_pqc is not None:
+        from .pqc_core import (
+            CHALLENGE_ATTESTATION_SCHEME_V2,
+            PQC_REQUIRED_DOWNGRADE_REJECTED,
+            SETTLEMENT_ATTESTATION_SCHEME_V2,
+            evidence_has_pqc_fields,
+        )
+
+        expected_scheme = (
+            CHALLENGE_ATTESTATION_SCHEME_V2
+            if state == "CHALLENGED"
+            else SETTLEMENT_ATTESTATION_SCHEME_V2
+        )
+        scheme = str(verif.get("attestation_scheme") or "").strip()
+        if scheme != expected_scheme or not evidence_has_pqc_fields(verif):
+            errs.append(
+                f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: expected_verifier_pqc_pubkeys pin requires "
+                f"{expected_scheme} (got {scheme or 'v1'})"
+            )
+
+    if allow_bip is not None:
+        allow_bip_set = set(allow_bip)
+        if state == "CHALLENGED":
+            raw_bip = [verif.get("challenger_pubkey")] if verif.get("challenger_pubkey") is not None else []
+            field_lbl = "challenger_pubkey"
+        elif state == "SETTLED_BY_ORACLE":
+            raw_bip = verif.get("verifier_pubkeys")
+            field_lbl = "verifier_pubkeys"
+        else:
+            raw_bip = verif.get("quorum_pubkeys")
+            field_lbl = "quorum_pubkeys"
+        if not isinstance(raw_bip, (list, tuple)) or not raw_bip:
+            errs.append(f"expected_verifier_pubkeys pin failed: missing {field_lbl}")
+        else:
+            bad_bip = False
+            for pk in raw_bip:
+                if not isinstance(pk, str) or not _HEX64.fullmatch(pk.strip()):
+                    bad_bip = True
+                    break
+                if pk.strip().lower() not in allow_bip_set:
+                    bad_bip = True
+                    break
+            if bad_bip:
+                errs.append(
+                    f"expected_verifier_pubkeys mismatch: {field_lbl} contains key outside pinned verifier allowlist"
+                )
+
+    if allow_pqc is not None:
+        allow_pqc_set = set(allow_pqc)
+        if state == "CHALLENGED":
+            raw_pqc = (
+                [verif.get("challenger_pqc_pubkey")]
+                if verif.get("challenger_pqc_pubkey") is not None
+                else []
+            )
+            pqc_lbl = "challenger_pqc_pubkey"
+        elif state == "SETTLED_BY_ORACLE":
+            raw_pqc = verif.get("verifier_pqc_pubkeys")
+            pqc_lbl = "verifier_pqc_pubkeys"
+        else:
+            raw_pqc = verif.get("quorum_pqc_pubkeys")
+            pqc_lbl = "quorum_pqc_pubkeys"
+        if not isinstance(raw_pqc, (list, tuple)) or not raw_pqc:
+            errs.append(f"expected_verifier_pqc_pubkeys pin failed: missing {pqc_lbl}")
+        else:
+            if any(not isinstance(pk, str) or pk not in allow_pqc_set for pk in raw_pqc):
+                errs.append(
+                    f"expected_verifier_pqc_pubkeys mismatch: {pqc_lbl} contains key outside pinned PQC verifier allowlist"
+                )
+    return errs
+
+
 def verify_bundle_dict(
     bundle: Dict[str, Any],
     content_path: Optional[str] = None,
@@ -553,11 +725,15 @@ def verify_bundle_dict(
     require_canonical_mass: bool = False,
     require_envelope_signature: bool = False,
     require_pqc: bool = False,
+    *,
+    expected_verifier_pubkeys: Optional[Union[Sequence[str], str]] = None,
+    expected_verifier_pqc_pubkeys: Optional[Union[Sequence[str], str]] = None,
 ) -> Tuple[List[str], List[str]]:
     """Fail-closed verification of a `veritas_ai_bundle_v1` dict.
 
     Returns (errors, notes). Empty errors list means verification passed.
     """
+    eff_require_pqc = bool(require_pqc or expected_verifier_pqc_pubkeys is not None)
     errs = validate_ai_bundle_structure(bundle)
     notes: List[str] = []
     if errs:
@@ -607,11 +783,11 @@ def verify_bundle_dict(
             errs.append(f"seal_id reconstruction error: {exc}")
             expected = None
         if expected is None:
-            notes.append(f"seal_id {sid!r}: not reconstructible from bundle fields")
+            errs.append(f"seal_id {sid!r}: not reconstructible from bundle fields")
         elif expected != sid:
             errs.append(f"seal_id mismatch: expected={expected} bundle={sid}")
     else:
-        notes.append("seal_id empty")
+        errs.append("seal_id empty")
 
     l1_raw = bundle.get("l1")
     if l1_raw is not None and not isinstance(l1_raw, dict):
@@ -641,7 +817,7 @@ def verify_bundle_dict(
         bundle_digest=b_digest,
         content_sha256=c_sha,
         claimant_pqc_pubkeys=claimant_pqc_pks,
-        require_pqc=require_pqc,
+        require_pqc=eff_require_pqc,
     )
     errs.extend(em_errs)
     notes.extend(em_notes)
@@ -658,7 +834,7 @@ def verify_bundle_dict(
         errs.append("epistemic_mass_status=LEGACY_NONCANONICAL (--require-canonical-mass enabled)")
 
     if not entries:
-        if require_pqc:
+        if eff_require_pqc:
             from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
 
             errs.append(
@@ -762,9 +938,18 @@ def verify_bundle_dict(
                         "cannot verify veritas/bundle-sig/v2 without NIST FIPS 205 backend"
                     )
                     continue
-                ok_pqc = bool(pqc_pk_bytes is not None and pqc_sig_bytes is not None and backend.verify(pqc_pk_bytes, envelope_msg_v2, pqc_sig_bytes))
-                if not ok_pqc:
-                    errs.append(f"signatures[{idx}]: SLH-DSA-SHA2-128s signature INVALID")
+                try:
+                    ok_pqc = bool(
+                        pqc_pk_bytes is not None
+                        and pqc_sig_bytes is not None
+                        and backend.verify(pqc_pk_bytes, envelope_msg_v2, pqc_sig_bytes)
+                    )
+                except (ValueError, TypeError) as exc:
+                    errs.append(f"signatures[{idx}]: SLH-DSA-SHA2-128s verification error ({exc})")
+                    ok_pqc = False
+                else:
+                    if not ok_pqc:
+                        errs.append(f"signatures[{idx}]: SLH-DSA-SHA2-128s signature INVALID")
                 if ok_bip and ok_pqc:
                     notes.append(
                         f"signatures[{idx}]: Hybrid BIP-340 + SLH-DSA-SHA2-128s signature OK "
@@ -782,7 +967,7 @@ def verify_bundle_dict(
                 continue
 
             if scheme == BUNDLE_SIG_SCHEME_V1:
-                if require_pqc:
+                if eff_require_pqc:
                     from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
 
                     errs.append(
@@ -795,7 +980,7 @@ def verify_bundle_dict(
                     continue
                 message = envelope_msg
             elif scheme == "":
-                if require_pqc:
+                if eff_require_pqc:
                     from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
 
                     errs.append(
@@ -830,6 +1015,18 @@ def verify_bundle_dict(
                     "— warning: ai_claim and metadata are not covered; upgrade to veritas/bundle-sig/v1"
                 )
 
+    if expected_verifier_pubkeys is not None or expected_verifier_pqc_pubkeys is not None:
+        vpin_errs = _verify_verifier_pins(
+            bundle,
+            claimant_pks=claimant_pks,
+            claimant_pqc_pks=claimant_pqc_pks,
+            expected_verifier_pubkeys=expected_verifier_pubkeys,
+            expected_verifier_pqc_pubkeys=expected_verifier_pqc_pubkeys,
+        )
+        for v_err in vpin_errs:
+            if v_err not in errs:
+                errs.append(v_err)
+
     return errs, notes
 
 
@@ -838,14 +1035,21 @@ def verify_bundle_key_pins(
     *,
     expected_pubkey: Optional[str] = None,
     expected_pqc_pubkey: Optional[str] = None,
+    expected_verifier_pubkeys: Optional[Union[Sequence[str], str]] = None,
+    expected_verifier_pqc_pubkeys: Optional[Union[Sequence[str], str]] = None,
 ) -> List[str]:
-    """Enforce optional publisher key pinning and signature-entry structure.
+    """Enforce optional publisher/verifier key pinning and signature-entry structure.
 
     NOTE: This helper does NOT verify cryptographic signatures itself; always
     pair it with full verification (``verify_bundle_dict`` or ``check_document``).
     """
     errs: List[str] = []
-    if expected_pubkey is None and expected_pqc_pubkey is None:
+    if (
+        expected_pubkey is None
+        and expected_pqc_pubkey is None
+        and expected_verifier_pubkeys is None
+        and expected_verifier_pqc_pubkeys is None
+    ):
         return errs
 
     valid_exp_pub: Optional[str] = None
@@ -868,6 +1072,10 @@ def verify_bundle_key_pins(
     if not isinstance(bundle, dict):
         errs.append("bundle is not a JSON object")
         return errs
+
+    sigs_raw = bundle.get("signatures")
+    if isinstance(sigs_raw, list) and len(sigs_raw) > MAX_BUNDLE_SIGNATURES:
+        errs.append(f"signatures list exceeds maximum of {MAX_BUNDLE_SIGNATURES} entries")
 
     entries = _signature_entries(bundle)
     ident_raw = bundle.get("identity")
@@ -927,6 +1135,52 @@ def verify_bundle_key_pins(
                 errs.append(
                     f"expected_pqc_pubkey mismatch: every v2 signature must match pinned key {valid_exp_pqc[:16]}..."
                 )
+
+    claimant_pks, _ = _collect_claimant_pubkeys(bundle, entries)
+    claimant_pqc_pks, _ = _collect_claimant_pqc_pubkeys(bundle, entries)
+
+    if expected_verifier_pubkeys is not None or expected_verifier_pqc_pubkeys is not None:
+        vpin_errs = _verify_verifier_pins(
+            bundle,
+            claimant_pks=claimant_pks,
+            claimant_pqc_pks=claimant_pqc_pks,
+            expected_verifier_pubkeys=expected_verifier_pubkeys,
+            expected_verifier_pqc_pubkeys=expected_verifier_pqc_pubkeys,
+        )
+        for v_err in vpin_errs:
+            if v_err not in errs:
+                errs.append(v_err)
+
+    if valid_exp_pqc is not None or expected_verifier_pqc_pubkeys is not None:
+        em = bundle.get("epistemic_mass")
+        verif = em.get("m_verifiability") if isinstance(em, dict) else None
+        if isinstance(verif, dict):
+            state = str(verif.get("state") or "").strip().upper()
+            if state in ("CHALLENGED", "SETTLED_BY_ORACLE", "SETTLED_BY_CONSENSUS"):
+                from .pqc_core import validate_pqc_verifiability_evidence
+
+                try:
+                    b_digest: Optional[str] = compute_bundle_digest(bundle)
+                except (ValueError, TypeError):
+                    b_digest = None
+                eff_target = str(
+                    b_digest
+                    or bundle.get("content_sha256")
+                    or verif.get("bundle_digest")
+                    or verif.get("content_sha256")
+                    or ""
+                ).strip().lower()
+                pqc_verif_errs = validate_pqc_verifiability_evidence(
+                    state,
+                    verif,
+                    claimant_pqc_pubkeys=claimant_pqc_pks,
+                    eff_target_digest=eff_target,
+                    require_pqc=True,
+                )
+                for p_err in pqc_verif_errs:
+                    if p_err not in errs:
+                        errs.append(p_err)
+
     return errs
 
 
@@ -958,6 +1212,18 @@ def main(argv=None) -> int:
         default=None,
         help="Pin publisher NIST FIPS 205 SLH-DSA-SHA2-128s pubkey (64 lowercase hex chars; implies v2)",
     )
+    p.add_argument(
+        "--expected-verifier-pubkey",
+        action="append",
+        default=None,
+        help="Pin allowlisted external verifier/challenger BIP-340 x-only pubkey (64 lowercase hex; repeatable/comma-separated)",
+    )
+    p.add_argument(
+        "--expected-verifier-pqc-pubkey",
+        action="append",
+        default=None,
+        help="Pin allowlisted external verifier/challenger SLH-DSA-SHA2-128s pubkey (64 lowercase hex; repeatable/comma-separated; implies v2)",
+    )
     args = p.parse_args(argv)
 
     try:
@@ -967,7 +1233,11 @@ def main(argv=None) -> int:
         print(" -", f"cannot load bundle JSON: {exc}")
         return 1
 
-    eff_require_pqc = bool(args.require_pqc or args.expected_pqc_pubkey is not None)
+    eff_require_pqc = bool(
+        args.require_pqc
+        or args.expected_pqc_pubkey is not None
+        or args.expected_verifier_pqc_pubkey is not None
+    )
     eff_require_sig = bool(args.require_signature or args.expected_pubkey is not None)
     errs, notes = verify_bundle_dict(
         bundle,
@@ -976,14 +1246,19 @@ def main(argv=None) -> int:
         require_canonical_mass=args.require_canonical_mass,
         require_envelope_signature=args.require_envelope_signature,
         require_pqc=eff_require_pqc,
+        expected_verifier_pubkeys=args.expected_verifier_pubkey,
+        expected_verifier_pqc_pubkeys=args.expected_verifier_pqc_pubkey,
     )
     errs.extend(
         verify_bundle_key_pins(
             bundle,
             expected_pubkey=args.expected_pubkey,
             expected_pqc_pubkey=args.expected_pqc_pubkey,
+            expected_verifier_pubkeys=args.expected_verifier_pubkey,
+            expected_verifier_pqc_pubkeys=args.expected_verifier_pqc_pubkey,
         )
     )
+    errs = list(dict.fromkeys(errs))
     em_status = classify_epistemic_mass(bundle)
     if errs:
         print("FAIL", args.bundle)
