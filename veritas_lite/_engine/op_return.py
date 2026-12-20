@@ -20,16 +20,20 @@ from .constants import (
 
 # ─── Canonical Bitcoin Mainnet OP_RETURN Builder ──────────────────────
 def build_op_return_script(payload_bytes: bytes) -> bytes:
-    """Build a canonical Bitcoin OP_RETURN scriptPubKey (data <= 80 B, script <= 83 B).
+    """Build a canonical Bitcoin OP_RETURN scriptPubKey (1..80 B data, 3..83 B script).
 
-    - 0 <= len <= 75: OP_RETURN || len || data (direct push)
+    - 1 <= len <= 75: OP_RETURN || len || data (direct push)
     - 76 <= len <= 80: OP_RETURN || OP_PUSHDATA1 (0x4c) || len || data
-    - len > 80: raises ValueError (never silently truncates)
+    - len == 0 or len > 80: raises ValueError (never emits empty 6a00 or truncates)
     """
     if not isinstance(payload_bytes, (bytes, bytearray)):
         raise TypeError(f"OP_RETURN payload must be bytes, got {type(payload_bytes).__name__}")
     payload = bytes(payload_bytes)
     length = len(payload)
+    if length == 0:
+        raise ValueError(
+            "OP_RETURN payload cannot be empty (requires 1..80 bytes)."
+        )
     if length > OPRETURN_HARD_LIMIT:
         raise ValueError(
             f"OP_RETURN payload too large: {length} bytes (max {OPRETURN_HARD_LIMIT}). "

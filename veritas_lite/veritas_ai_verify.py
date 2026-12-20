@@ -423,9 +423,10 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
     elif isinstance(sigs, list):
         for item in sigs:
             if isinstance(item, dict):
+                sig_hex = str(item.get("sig") or item.get("schnorr_hex") or "").strip()
                 explicit_pub = str(item.get("pubkey") or "").strip()
                 entry = {
-                    "sig": str(item.get("sig") or item.get("schnorr_hex") or "").strip(),
+                    "sig": sig_hex,
                     "pubkey": explicit_pub or default_pub,
                     "explicit_pubkey": explicit_pub,
                     "scheme": str(item.get("scheme") or "").strip(),
@@ -437,6 +438,8 @@ def _signature_entries(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
                 }
                 if ident_invalid and not explicit_pub:
                     entry["invalid"] = ident_invalid
+                elif not sig_hex:
+                    entry["invalid"] = "incomplete signature metadata (signature entry missing schnorr_hex)"
                 entries.append(entry)
             else:
                 entries.append({
@@ -836,7 +839,11 @@ def verify_bundle_key_pins(
     expected_pubkey: Optional[str] = None,
     expected_pqc_pubkey: Optional[str] = None,
 ) -> List[str]:
-    """Enforce optional publisher key pinning for BIP-340 and/or FIPS 205 SLH-DSA keys."""
+    """Enforce optional publisher key pinning and signature-entry structure.
+
+    NOTE: This helper does NOT verify cryptographic signatures itself; always
+    pair it with full verification (``verify_bundle_dict`` or ``check_document``).
+    """
     errs: List[str] = []
     if expected_pubkey is None and expected_pqc_pubkey is None:
         return errs

@@ -23,9 +23,13 @@ from veritas_lite.veritas_ai_bundle import (
     compute_bundle_digest,
     write_ai_bundle,
 )
-from veritas_lite.veritas_ai_verify import verify_bundle_dict, verify_bundle_key_pins
+from veritas_lite.veritas_ai_verify import (
+    validate_op_return_hex,
+    verify_bundle_dict,
+    verify_bundle_key_pins,
+)
 from veritas_lite.veritas_check import _hex64 as check_hex64, check_document, main as check_main
-from veritas_lite.veritas_engine import generate_blake2b_seal_id
+from veritas_lite.veritas_engine import build_op_return_script, generate_blake2b_seal_id
 from veritas_lite.veritas_iteration_loop import IterationLoopError, _hex64
 from veritas_lite.veritas_manifest import (
     _validate_rel_path,
@@ -537,3 +541,37 @@ def test_build_ai_bundle_rejects_invalid_signatures_types_when_unsigned():
     # Empty list stays list (not coerced to {}) when unsigned
     b_list = build_ai_bundle(content_bytes=b"hello", signatures=[])  # type: ignore[arg-type]
     assert b_list["signatures"] == []
+
+
+def test_key_pinning_rejects_sigless_list_entries_standalone():
+    base = build_ai_bundle(content_bytes=b"sigless-list-pin", ai_claim="standalone pin", confirmations_btc=2)
+    base["identity"] = {"key_type": "bip340-untweaked-xonly", "pubkey_xonly": PUB_A}
+    bd = compute_bundle_digest(base)
+    msg_v1 = canonical_bundle_signing_bytes(base)
+    sig_a = sign_schnorr(PRIV_A, msg_v1).hex()
+
+    b_trailing_garbage = copy.deepcopy(base)
+    b_trailing_garbage["signatures"] = [
+        {"scheme": BUNDLE_SIG_SCHEME_V1, "bundle_digest": bd, "pubkey": PUB_A, "schnorr_hex": sig_a},
+        {"invalid": "garbage"},
+    ]
+    errs_garbage = verify_bundle_key_pins(b_trailing_garbage, expected_pubkey=PUB_A)
+    assert any("missing schnorr_hex" in e for e in errs_garbage), errs_garbage
+
+    b_empty_dict = copy.deepcopy(base)
+    b_empty_dict["signatures"] = [{}]
+    errs_empty = verify_bundle_key_pins(b_empty_dict, expected_pubkey=PUB_A)
+    assert any("missing schnorr_hex" in e for e in errs_empty), errs_empty
+
+
+def test_op_return_rejects_empty_payload_and_accepts_one_byte(capsys):
+    with pytest.raises(ValueError, match="empty"):
+        build_op_return_script(b"")
+
+    for argv in (["op-return", ""], ["op-return", "--utf8", ""], ["op-return", "--hex", ""]):
+        assert cli_main(argv) == 1
+        assert "FAIL op-return:" in capsys.readouterr().err
+
+    s1 = build_op_return_script(b"x")
+    assert s1 == bytes.fromhex("6a0178")
+    assert not validate_op_return_hex(s1.hex())
