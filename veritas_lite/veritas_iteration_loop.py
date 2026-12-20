@@ -193,16 +193,13 @@ def canonical_seal_bytes(
     ).encode("utf-8")
 
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 def _hex64(value: object, field: str) -> str:
-    if not isinstance(value, str):
-        raise IterationLoopError(f"{field} must be a 64-char hex string")
-    text = value.strip().lower()
-    if not _HEX64_RE.fullmatch(text):
-        raise IterationLoopError(f"{field} must be a 64-char hex string")
-    return text
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
+        raise IterationLoopError(f"{field} must be a 64-char lowercase hex string")
+    return value
 
 
 def _nonempty(value: object, field: str) -> str:

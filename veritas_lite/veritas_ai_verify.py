@@ -76,9 +76,10 @@ _SCALAR_MASS_KEYS = frozenset({
     "m_e",
 })
 
-_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
-_HEX_EVEN = re.compile(r"^[0-9a-fA-F]+$")
-_NOTARY_SEAL = re.compile(r"^VERITAS-([0-9A-F]{8})-\d+$")
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}\Z")
+_LOWER_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+_HEX_EVEN = re.compile(r"^[0-9a-fA-F]+\Z")
+_NOTARY_SEAL = re.compile(r"^VERITAS-([0-9A-F]{8})-\d+\Z")
 
 
 def validate_op_return_hex(opr_hex: str) -> List[str]:
@@ -702,6 +703,18 @@ def verify_bundle_dict(
                     errs.append(f"signatures[{idx}]: cannot serialize canonical v2 envelope for signature verification")
                     continue
                 ident_d = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
+                ident_pub, ident_pub_errs = resolve_identity_pubkey(ident_d)
+                if ident_pub_errs:
+                    continue
+                if not ident_pub:
+                    errs.append(
+                        f"signatures[{idx}]: {BUNDLE_SIG_SCHEME_V2} requires identity.pubkey_xonly "
+                        "(or taproot_xonly) to be committed inside AUTHOR_COMMITMENT_FIELDS"
+                    )
+                    continue
+                if ident_pub != str(e.get("pubkey") or "").strip().lower():
+                    errs.append(f"signatures[{idx}]: pubkey mismatch with identity")
+                    continue
                 ident_alg = ident_d.get("pqc_alg")
                 ident_pqc_pk = ident_d.get("pqc_pubkey")
                 if ident_alg is None or ident_pqc_pk is None:
@@ -827,48 +840,85 @@ def verify_bundle_key_pins(
     errs: List[str] = []
     if expected_pubkey is None and expected_pqc_pubkey is None:
         return errs
-    if not isinstance(bundle, dict):
-        return ["bundle is not a JSON object"]
 
-    entries = _signature_entries(bundle)
-    ident = bundle.get("identity") if isinstance(bundle.get("identity"), dict) else {}
-    ident_pub, ident_errs = resolve_identity_pubkey(ident)
-    errs.extend(ident_errs)
-
+    valid_exp_pub: Optional[str] = None
     if expected_pubkey is not None:
-        if not isinstance(expected_pubkey, str) or not _HEX64.match(expected_pubkey.strip()):
-            return ["expected_pubkey must be a 64-char hex x-only BIP-340 public key"]
-        exp_pub = expected_pubkey.strip().lower()
-        if not entries:
-            errs.append(f"expected_pubkey pin failed: bundle is unsigned (expected {exp_pub[:16]}...)")
+        if not isinstance(expected_pubkey, str) or not _LOWER_HEX64.fullmatch(expected_pubkey):
+            errs.append("expected_pubkey must be a 64-char lowercase hex x-only BIP-340 public key")
         else:
-            if ident_pub and ident_pub != exp_pub:
-                errs.append(
-                    f"expected_pubkey mismatch in identity: got={ident_pub[:16]}... expected={exp_pub[:16]}..."
-                )
-            if not any(str(e.get("pubkey") or "").strip().lower() == exp_pub for e in entries):
-                errs.append(f"expected_pubkey mismatch: no signature matches pinned key {exp_pub[:16]}...")
+            valid_exp_pub = expected_pubkey
 
+    valid_exp_pqc: Optional[str] = None
     if expected_pqc_pubkey is not None:
-        from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED, validate_pqc_pubkey_hex
+        from .pqc_core import validate_pqc_pubkey_hex
 
         _, pin_err = validate_pqc_pubkey_hex(expected_pqc_pubkey)
         if pin_err:
-            return [f"expected_pqc_pubkey invalid: {pin_err}"]
+            errs.append(f"expected_pqc_pubkey invalid: {pin_err}")
+        else:
+            valid_exp_pqc = str(expected_pqc_pubkey)
+
+    if not isinstance(bundle, dict):
+        errs.append("bundle is not a JSON object")
+        return errs
+
+    entries = _signature_entries(bundle)
+    ident_raw = bundle.get("identity")
+    ident = ident_raw if isinstance(ident_raw, dict) else {}
+    ident_pub, ident_errs = resolve_identity_pubkey(ident_raw if ident_raw is not None else ident)
+    errs.extend(ident_errs)
+
+    for idx, e in enumerate(entries):
+        if e.get("invalid"):
+            errs.append(
+                f"signatures[{idx}]: invalid signature entry rejected under key pinning ({e['invalid']})"
+            )
+
+    if valid_exp_pub is not None:
+        if not entries:
+            errs.append(f"expected_pubkey pin failed: bundle is unsigned (expected {valid_exp_pub[:16]}...)")
+        else:
+            if ident_pub and ident_pub != valid_exp_pub:
+                errs.append(
+                    f"expected_pubkey mismatch in identity: got={ident_pub[:16]}... expected={valid_exp_pub[:16]}..."
+                )
+            if not all(
+                not e.get("invalid")
+                and isinstance(e.get("pubkey"), str)
+                and bool(_HEX64.fullmatch(e["pubkey"]))
+                and e["pubkey"].lower() == valid_exp_pub
+                for e in entries
+            ):
+                errs.append(
+                    f"expected_pubkey mismatch: every signature must match pinned key {valid_exp_pub[:16]}..."
+                )
+
+    if valid_exp_pqc is not None:
+        from .pqc_core import PQC_REQUIRED_DOWNGRADE_REJECTED
+
         v2_entries = [e for e in entries if (e.get("scheme") or "") == BUNDLE_SIG_SCHEME_V2]
-        if not v2_entries:
+        if not entries or not v2_entries:
             errs.append(
                 f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: expected_pqc_pubkey pin requires {BUNDLE_SIG_SCHEME_V2}"
             )
         else:
-            ident_pqc = ident.get("pqc_pubkey")
-            if ident_pqc is None or str(ident_pqc) != expected_pqc_pubkey:
+            if len(v2_entries) != len(entries):
                 errs.append(
-                    f"expected_pqc_pubkey mismatch in identity (expected {expected_pqc_pubkey[:16]}...)"
+                    f"{PQC_REQUIRED_DOWNGRADE_REJECTED}: all signature entries must use {BUNDLE_SIG_SCHEME_V2} "
+                    "when expected_pqc_pubkey pin is active"
                 )
-            if not any(str(e.get("pqc_pubkey") or "") == expected_pqc_pubkey for e in v2_entries):
+            if ident.get("pqc_pubkey") != valid_exp_pqc:
                 errs.append(
-                    f"expected_pqc_pubkey mismatch: no v2 signature matches pinned key {expected_pqc_pubkey[:16]}..."
+                    f"expected_pqc_pubkey mismatch in identity (expected {valid_exp_pqc[:16]}...)"
+                )
+            if not all(
+                not e.get("invalid")
+                and isinstance(e.get("pqc_pubkey"), str)
+                and e.get("pqc_pubkey") == valid_exp_pqc
+                for e in v2_entries
+            ):
+                errs.append(
+                    f"expected_pqc_pubkey mismatch: every v2 signature must match pinned key {valid_exp_pqc[:16]}..."
                 )
     return errs
 

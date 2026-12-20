@@ -125,7 +125,21 @@ def export_mission_bundle(
 
         out_abs = os.path.abspath(out_dir)
         artifacts_dir = os.path.join(out_abs, "artifacts")
-        if os.path.exists(artifacts_dir):
+        manifest_path = os.path.join(out_abs, "mission_manifest.json")
+        bundle_path = os.path.join(out_abs, "mission_bundle.json")
+
+        if os.path.islink(out_abs):
+            raise ValueError(f"Refusing symlink path: {out_abs}")
+        if os.path.lexists(out_abs) and not os.path.isdir(out_abs):
+            raise ValueError(f"Refusing non-directory output path: {out_abs}")
+        if os.path.islink(artifacts_dir):
+            raise ValueError(f"Refusing symlink path: {artifacts_dir}")
+        if os.path.lexists(manifest_path):
+            raise ValueError(f"Refusing to overwrite existing manifest path: {manifest_path}")
+        if os.path.lexists(bundle_path):
+            raise ValueError(f"Refusing to overwrite existing bundle path: {bundle_path}")
+
+        if os.path.lexists(artifacts_dir):
             if not os.path.isdir(artifacts_dir):
                 raise ValueError(f"Refusing to overwrite non-directory path: {artifacts_dir}")
             if os.listdir(artifacts_dir):
@@ -133,7 +147,13 @@ def export_mission_bundle(
                     f"Refusing to clear non-empty artifacts directory: {artifacts_dir} "
                     "(use a fresh output directory)"
                 )
-        os.makedirs(artifacts_dir, exist_ok=True)
+        else:
+            try:
+                os.makedirs(artifacts_dir, exist_ok=False)
+            except FileExistsError as exc:
+                raise ValueError(
+                    f"Artifacts directory appeared concurrently during export: {artifacts_dir}"
+                ) from exc
 
         # 1. Snapshot FleetRoster & FlightRecorder (mandatory)
         roster_out = os.path.join(artifacts_dir, "fleet_roster.json")
@@ -177,7 +197,6 @@ def export_mission_bundle(
 
         # 3. Freeze epoch artifacts directory via veritas_manifest_v1
         manifest = build_manifest(artifacts_dir)
-        manifest_path = os.path.join(out_abs, "mission_manifest.json")
         write_manifest(manifest, manifest_path)
 
         # 4. Build canonical two-layer signed veritas_ai_bundle_v1 (strictly UNVERIFIED)
@@ -201,7 +220,6 @@ def export_mission_bundle(
         if bundle["epistemic_mass"]["m_verifiability"]["state"] != VerifiabilityState.UNVERIFIED.value:
             raise RuntimeError("Invariant breach: freshly exported mission bundle must be UNVERIFIED")
 
-        bundle_path = os.path.join(out_abs, "mission_bundle.json")
         write_ai_bundle(bundle, bundle_path)
         return bundle
 

@@ -64,9 +64,10 @@ _SCALAR_KEYS = frozenset({
     "epistemic_truth",
     "m_e",
 })
-_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
-_HEX128 = re.compile(r"^[0-9a-fA-F]{128}$")
-_SEAL = re.compile(r"^blake2b_[0-9a-f]{64}$")
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}\Z")
+_LOWER_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+_HEX128 = re.compile(r"^[0-9a-fA-F]{128}\Z")
+_SEAL = re.compile(r"^blake2b_[0-9a-f]{64}\Z")
 
 Doc = Dict[str, Any]
 Reason = Optional[str]
@@ -374,6 +375,8 @@ def _signature(doc: Doc, content_sha256: str, *, require_pqc: bool = False) -> R
             validate_pqc_sig_b64,
         )
 
+        if not ident_pub or ident_pub != pub.lower():
+            return "SIGNATURE"
         ident_alg = ident.get("pqc_alg")
         ident_pqc_pk = ident.get("pqc_pubkey")
         if ident_alg is None or ident_pqc_pk is None:
@@ -439,6 +442,15 @@ def check_document(
     expected_pqc_pubkey: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Return (True, None) on pass or (False, reason_token) on fail."""
+    if expected_pubkey is not None:
+        if not isinstance(expected_pubkey, str) or not _LOWER_HEX64.fullmatch(expected_pubkey):
+            return False, "USAGE"
+    if expected_pqc_pubkey is not None:
+        from .pqc_core import validate_pqc_pubkey_hex
+
+        _, pin_err = validate_pqc_pubkey_hex(expected_pqc_pubkey)
+        if pin_err:
+            return False, "USAGE"
     if not isinstance(doc, dict):
         return False, "SCHEMA"
     if doc.get("identity") is not None and not isinstance(doc.get("identity"), dict):
@@ -506,6 +518,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     require_pqc = False
     expected_pubkey: Optional[str] = None
     expected_pqc_pubkey: Optional[str] = None
+    seen_expected_pubkey = False
+    seen_expected_pqc_pubkey = False
+    usage_error = False
     positional: List[str] = []
 
     i = 0
@@ -516,23 +531,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif tok == "--require-pqc":
             require_pqc = True
         elif tok == "--expected-pubkey":
-            if i + 1 >= len(raw_args):
-                _out(b"FAIL\n")
-                _err("USAGE")
-                return 1
-            i += 1
-            expected_pubkey = raw_args[i]
+            if seen_expected_pubkey or i + 1 >= len(raw_args):
+                usage_error = True
+                if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("-"):
+                    i += 1
+            else:
+                seen_expected_pubkey = True
+                i += 1
+                expected_pubkey = raw_args[i]
         elif tok.startswith("--expected-pubkey="):
-            expected_pubkey = tok.split("=", 1)[1]
+            if seen_expected_pubkey:
+                usage_error = True
+            else:
+                seen_expected_pubkey = True
+                expected_pubkey = tok.split("=", 1)[1]
         elif tok == "--expected-pqc-pubkey":
-            if i + 1 >= len(raw_args):
-                _out(b"FAIL\n")
-                _err("USAGE")
-                return 1
-            i += 1
-            expected_pqc_pubkey = raw_args[i]
+            if seen_expected_pqc_pubkey or i + 1 >= len(raw_args):
+                usage_error = True
+                if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("-"):
+                    i += 1
+            else:
+                seen_expected_pqc_pubkey = True
+                i += 1
+                expected_pqc_pubkey = raw_args[i]
         elif tok.startswith("--expected-pqc-pubkey="):
-            expected_pqc_pubkey = tok.split("=", 1)[1]
+            if seen_expected_pqc_pubkey:
+                usage_error = True
+            else:
+                seen_expected_pqc_pubkey = True
+                expected_pqc_pubkey = tok.split("=", 1)[1]
         else:
             positional.append(tok)
         i += 1
@@ -540,7 +567,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ok_token = b"zgodne\n" if legacy_pl else b"OK\n"
     fail_token = b"niezgodne\n" if legacy_pl else b"FAIL\n"
 
-    if len(positional) != 1 or positional[0].startswith("-"):
+    if usage_error or len(positional) != 1 or positional[0].startswith("-"):
         _out(fail_token)
         _err("USAGE")
         return 1

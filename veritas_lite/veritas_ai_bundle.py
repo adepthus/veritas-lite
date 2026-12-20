@@ -225,9 +225,15 @@ def build_ai_bundle(
         blake = blake or hashlib.blake2b(content_bytes, digest_size=32).hexdigest()
 
     eff_identity = dict(identity or {})
+    if signatures is not None and not isinstance(signatures, (dict, list)):
+        raise TypeError("signatures must be a dict, list, or None")
     if sign_privkey is not None and signatures is not None and not isinstance(signatures, dict):
         raise TypeError("signatures must be a dict or None when signing a bundle")
-    eff_sigs = dict(signatures or {}) if isinstance(signatures, dict) else (signatures or {})
+    eff_sigs: Any = (
+        {}
+        if signatures is None
+        else (dict(signatures) if isinstance(signatures, dict) else list(signatures))
+    )
     signer_pub_hex: Optional[str] = None
 
     if sign_privkey is not None and sha:

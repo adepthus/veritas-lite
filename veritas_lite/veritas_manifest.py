@@ -20,7 +20,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from ._json_strict import strict_json_load_file
 
 SCHEMA = "veritas_manifest_v1"
-_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}\Z")
+_LOWER_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 
 SKIP_DIR_NAMES = frozenset({
     ".git",
@@ -50,6 +51,15 @@ def _validate_rel_path(rel: str) -> str:
         or os.path.isabs(rel)
     ):
         raise ValueError(f"Path escapes manifest root: {rel!r}")
+    if (
+        rel == "."
+        or rel.startswith("./")
+        or "/./" in rel
+        or rel.endswith("/.")
+        or "//" in rel
+        or rel.endswith("/")
+    ):
+        raise ValueError(f"Manifest relative path is non-canonical: {rel!r}")
     return rel
 
 
@@ -168,28 +178,39 @@ def load_manifest(path: str) -> Dict:
     data = strict_json_load_file(path)
     if not isinstance(data, dict):
         raise ValueError("Manifest JSON must be an object")
-    if "root_sha256" in data and data["root_sha256"] is not None:
-        _validate_digest_field(data["root_sha256"])
-    files = data.get("files")
-    if files is not None:
-        if not isinstance(files, list):
-            raise ValueError("Manifest 'files' field must be a list")
-        for item in files:
-            if not isinstance(item, dict) or "path" not in item or "sha256" not in item:
-                raise ValueError("Manifest file entry must be a dict with 'path' and 'sha256'")
-            _validate_rel_path(item["path"])
-            _validate_digest_field(item["sha256"])
-        if "file_count" in data and data["file_count"] is not None:
-            if type(data["file_count"]) is not int or data["file_count"] != len(files):
+    if data.get("schema") != SCHEMA:
+        raise ValueError(f"Manifest schema must be {SCHEMA!r}, got {data.get('schema')!r}")
+    if "root_sha256" not in data or not isinstance(data["root_sha256"], str):
+        raise ValueError("Manifest missing required string 'root_sha256'")
+    _validate_digest_field(data["root_sha256"])
+    if not _LOWER_HEX64.fullmatch(data["root_sha256"]):
+        raise ValueError(f"Manifest root_sha256 must be lowercase 64-char hex: {data['root_sha256']!r}")
+    if "files" not in data or not isinstance(data["files"], list):
+        raise ValueError("Manifest 'files' field must be a list")
+    files = data["files"]
+    prev_path: Optional[str] = None
+    for item in files:
+        if not isinstance(item, dict) or "path" not in item or "sha256" not in item:
+            raise ValueError("Manifest file entry must be a dict with 'path' and 'sha256'")
+        rel = _validate_rel_path(item["path"])
+        _validate_digest_field(item["sha256"])
+        if prev_path is not None:
+            if rel == prev_path:
+                raise ValueError(f"Manifest contains duplicate path: {rel!r}")
+            if rel < prev_path:
                 raise ValueError(
-                    f"Manifest file_count mismatch: file_count={data['file_count']!r} len(files)={len(files)}"
+                    f"Manifest 'files' entries must be strictly sorted by path ({rel!r} after {prev_path!r})"
                 )
-        if "root_sha256" in data and data["root_sha256"] is not None:
-            recomputed = root_sha256(files)
-            if str(data["root_sha256"]).lower() != recomputed:
-                raise ValueError(
-                    f"Manifest root_sha256 mismatch: stored={data['root_sha256']} recomputed={recomputed}"
-                )
+        prev_path = rel
+    if "file_count" not in data or type(data["file_count"]) is not int or data["file_count"] != len(files):
+        raise ValueError(
+            f"Manifest file_count mismatch: file_count={data.get('file_count')!r} len(files)={len(files)}"
+        )
+    recomputed = root_sha256(files)
+    if data["root_sha256"] != recomputed:
+        raise ValueError(
+            f"Manifest root_sha256 mismatch: stored={data['root_sha256']} recomputed={recomputed}"
+        )
     return data
 
 
