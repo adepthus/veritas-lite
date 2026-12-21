@@ -29,8 +29,8 @@ Core `pip install veritas-lite` intentionally pins a single runtime dependency: 
 
 ### 2.2 Fail-Closed Native `ctypes_secp256k1` Enforcement (No Silent `py_secp256k1` Fallback)
 - On `embit` platforms or broken builds where `libsecp256k1` fails to load, `embit` may silently fall back to `embit.util.py_secp256k1` (pure Python, **non-constant-time**).
-- `veritas_lite.crypto_core` explicitly inspects `sys.modules` whenever `embit` cryptographic primitives are invoked: if `embit.util.py_secp256k1` is loaded or `embit.util.ctypes_secp256k1` is absent, `veritas-lite` **fails closed** with `RuntimeError` rather than executing non-constant-time ECC in production.
-- For isolated test environments only, the pure-Python fallback can be opted into explicitly by setting `VERITAS_ALLOW_PY_SECP256K1=1`. Never set this variable in production signing environments.
+- `veritas_lite.crypto_core` inspects the active runtime bindings on `embit.util.secp256k1` (`ec_pubkey_parse`, `schnorrsig_sign`, `schnorrsig_verify`) whenever `embit` cryptographic primitives are invoked: if any binding's `__module__` is not `"embit.util.ctypes_secp256k1"`, `veritas-lite` **fails closed** with `RuntimeError` rather than executing non-constant-time ECC in production.
+- For isolated test environments only, the pure-Python fallback can be opted into explicitly by setting `VERITAS_ALLOW_PY_SECP256K1=1`. **Threat note (environment-variable injection):** because this flag disables the native constant-time guard at runtime, untrusted callers or CI environments must not be allowed to inject `VERITAS_ALLOW_PY_SECP256K1=1` into production signing processes. Never set this variable in production.
 
 ### 2.3 Explicit BIP-340 x-only Field Range Guard (`0 < x < p`)
 - In addition to `libsecp256k1` validation, `veritas_lite.crypto_core` independently enforces `0 < int.from_bytes(x, "big") < SECP256K1_P` (where `SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F`) on 32-byte BIP-340 x-only public keys before verification and after key derivation.

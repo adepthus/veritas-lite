@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 from typing import Any, Dict, List, Tuple, Union
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_JSON_DEPTH = 64
+MAX_JSON_INT_DIGITS = 4300
 
 
 def _reject_duplicate_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -34,6 +36,13 @@ def _parse_strict_float(token: str) -> float:
     if val == 0.0 and math.copysign(1.0, val) < 0:
         raise ValueError("negative zero (-0.0) forbidden in strict JSON")
     return val
+
+
+def _parse_strict_int(token: str) -> int:
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise ValueError(f"JSON integer exceeds maximum of {MAX_JSON_INT_DIGITS} digits")
+    return int(token)
 
 
 def _has_surrogate(text: str) -> bool:
@@ -109,6 +118,7 @@ def strict_json_loads(
         object_pairs_hook=_reject_duplicate_pairs,
         parse_constant=_reject_nonstandard_constant,
         parse_float=_parse_strict_float,
+        parse_int=_parse_strict_int,
     )
     _reject_decoded_surrogates(parsed)
     return parsed
@@ -120,12 +130,18 @@ def strict_json_load_file(
     max_bytes: int = MAX_JSON_BYTES,
     max_depth: int = MAX_JSON_DEPTH,
 ) -> Any:
-    """Read a UTF-8 JSON file (bounded by max_bytes) and parse it strictly."""
+    """Read a regular UTF-8 JSON file (bounded by max_bytes) and parse it strictly."""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
         raise ValueError("max_bytes must be a positive integer")
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
         raise ValueError("max_depth must be a positive integer")
+    st_pre = os.stat(path)
+    if not stat.S_ISREG(st_pre.st_mode):
+        raise ValueError(f"JSON path must be a regular file: {path!r}")
     with open(path, "rb") as handle:
+        st_open = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st_open.st_mode):
+            raise ValueError(f"JSON path must be a regular file: {path!r}")
         data = handle.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"JSON file exceeds maximum size of {max_bytes} bytes")

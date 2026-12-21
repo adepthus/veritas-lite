@@ -32,11 +32,14 @@ import functools
 import inspect
 import io
 import json
+import logging
 import math
 import pathlib
 import threading
 import uuid
 from typing import Any, Callable, Dict, Optional, Set, Tuple
+
+_LOG = logging.getLogger(__name__)
 
 from ._file_lock import _sidecar_file_lock, reject_symlink_path
 from .crypto_core import xonly_pubkey_from_privkey
@@ -534,7 +537,7 @@ class VeritasToolGate:
             is_cancel = isinstance(exc, asyncio.CancelledError)
             err_payload = {"cancelled": True, "exception": exc} if is_cancel else exc
             err_name = "CancelledError" if is_cancel else type(exc).__name__
-            await asyncio.shield(
+            commit_task = asyncio.create_task(
                 self._commit_outcome_async(
                     tool_name,
                     pre_step,
@@ -543,6 +546,20 @@ class VeritasToolGate:
                     error_type=err_name,
                 )
             )
+
+            def _consume_commit_exc(task: "asyncio.Task[Any]") -> None:
+                if task.cancelled():
+                    return
+                task_exc = task.exception()
+                if task_exc is not None:
+                    _LOG.warning(
+                        "Tool '%s' post-execution audit commit task failed after cancellation: %s",
+                        tool_name,
+                        task_exc,
+                    )
+
+            commit_task.add_done_callback(_consume_commit_exc)
+            await asyncio.shield(commit_task)
             raise
         result_snap = _snapshot_value(result, "result")
         await self._commit_outcome_async(tool_name, pre_step, result_snap, ok=True)

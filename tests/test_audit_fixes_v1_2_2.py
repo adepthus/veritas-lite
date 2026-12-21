@@ -985,9 +985,20 @@ def test_r7_secp256k1_field_bounds_native_libsecp256k1_and_pyproject(monkeypatch
     for bad_x in (0, SECP256K1_P, SECP256K1_P + 1):
         assert verify_schnorr(bad_x.to_bytes(32, "big"), msg, sig) is False
 
-    # 2. Native libsecp256k1 guard fails closed on py_secp256k1 fallback unless opted in
+    # 2. Native libsecp256k1 guard checks active embit.util.secp256k1 bindings (not sys.modules history)
+    from embit.util import secp256k1 as embit_secp
+
     monkeypatch.delenv("VERITAS_ALLOW_PY_SECP256K1", raising=False)
     monkeypatch.setitem(sys.modules, "embit.util.py_secp256k1", object())
+    assert verify_schnorr(bytes.fromhex(AUTHOR_PK), msg, sig) is True
+
+    orig_parse = embit_secp.ec_pubkey_parse
+
+    def _fake_py_parse(*a, **kw):
+        return orig_parse(*a, **kw)
+
+    _fake_py_parse.__module__ = "embit.util.py_secp256k1"
+    monkeypatch.setattr(embit_secp, "ec_pubkey_parse", _fake_py_parse)
     with pytest.raises(RuntimeError, match="Native libsecp256k1 required"):
         verify_schnorr(bytes.fromhex(AUTHOR_PK), msg, sig)
 
@@ -998,3 +1009,124 @@ def test_r7_secp256k1_field_bounds_native_libsecp256k1_and_pyproject(monkeypatch
     # 3. pyproject.toml enforces upper bound on embit and keeps PQC optional
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "embit>=0.6.0,<0.9.0" in pyproject
+
+
+def test_followup_audit_fixes_pqc_json_and_double_cancel(tmp_path: Path, monkeypatch):
+    # (a) & (b) strict str type checks in canonical_*_v2 and validate_pqc_verifiability_evidence
+    with pytest.raises(TypeError, match="challenge_ref"):
+        pqc_core.canonical_challenge_message_v2("aa" * 32, 123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="challenger_pubkey"):
+        pqc_core.canonical_challenge_message_v2("aa" * 32, "ref", challenger_pubkey=["bad"])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="evidence_ref"):
+        pqc_core.canonical_settlement_message_v2(
+            "SETTLED_BY_ORACLE", "aa" * 32, "bitvm_fraud_proof", 456  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="signer_pubkeys"):
+        pqc_core.canonical_settlement_message_v2(
+            "SETTLED_BY_ORACLE", "aa" * 32, "bitvm_fraud_proof", "bb" * 32, signer_pubkeys=[True]  # type: ignore[list-item]
+        )
+
+    # Oversized / non-str secondary fields rejected even when short challenge_txid takes priority
+    bad_ch_ev = {
+        "attestation_scheme": pqc_core.CHALLENGE_ATTESTATION_SCHEME_V2,
+        "pqc_alg": pqc_core.PQC_ALG_SLH_DSA_SHA2_128S,
+        "challenge_txid": "cc" * 32,
+        "counter_seal_id": "x" * (pqc_core.MAX_COUNTER_SEAL_ID_LEN + 1),
+        "evidence_ref": 123,
+        "resolution_hash": ["not-a-str"],
+        "challenger_pubkey": VERIFIER1_PK,
+        "challenger_pqc_pubkey": "ab" * 32,
+        "challenger_pqc_sig": pqc_core.encode_pqc_sig_b64(b"\x01" * pqc_core.PQC_SIG_BYTES),
+    }
+    ch_errs = pqc_core.validate_pqc_verifiability_evidence(
+        "CHALLENGED",
+        bad_ch_ev,
+        claimant_pqc_pubkeys=[],
+        eff_target_digest="99" * 32,
+    )
+    assert any("counter_seal_id" in e and "maximum length" in e for e in ch_errs)
+    assert any("evidence_ref" in e and "must be a string" in e for e in ch_errs)
+    assert any("resolution_hash" in e and "must be a string" in e for e in ch_errs)
+
+    # Garbage / non-str entries inside raw_bip_pks fail closed (never silently dropped)
+    bad_bip_ev = {
+        "attestation_scheme": pqc_core.SETTLEMENT_ATTESTATION_SCHEME_V2,
+        "pqc_alg": pqc_core.PQC_ALG_SLH_DSA_SHA2_128S,
+        "mechanism": "bitvm_fraud_proof",
+        "evidence_ref": "aa" * 32,
+        "resolution_hash": "bb" * 32,
+        "verifier_pubkeys": [VERIFIER1_PK, "garbage", 123],
+        "verifier_pqc_pubkeys": ["ab" * 32],
+        "verifier_pqc_sigs": {"ab" * 32: pqc_core.encode_pqc_sig_b64(b"\x01" * pqc_core.PQC_SIG_BYTES)},
+    }
+    bip_errs = pqc_core.validate_pqc_verifiability_evidence(
+        "SETTLED_BY_ORACLE",
+        bad_bip_ev,
+        claimant_pqc_pubkeys=[],
+        eff_target_digest="99" * 32,
+    )
+    assert any("verifier_pubkeys[1]" in e for e in bip_errs)
+    assert any("verifier_pubkeys[2]" in e for e in bip_errs)
+
+    # (c) strict_json_loads rejects 4301-digit integer via _parse_strict_int
+    with pytest.raises(ValueError, match="4300 digits"):
+        strict_json_loads('{"n":' + ("9" * 4301) + "}")
+
+    # (d) strict_json_load_file rejects non-regular files (FIFO) and keeps FileNotFoundError
+    import stat
+    import types
+    import veritas_lite._json_strict as js_mod
+
+    missing = tmp_path / "does_not_exist.json"
+    with pytest.raises(FileNotFoundError):
+        strict_json_load_file(missing)
+
+    reg_file = tmp_path / "reg.json"
+    reg_file.write_text('{"ok":true}', encoding="utf-8")
+    monkeypatch.setattr(js_mod.os, "stat", lambda _p: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600))
+    with pytest.raises(ValueError, match="regular file"):
+        strict_json_load_file(reg_file)
+    monkeypatch.undo()
+
+    # Test post-open fstat FIFO check
+    monkeypatch.setattr(js_mod.os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600))
+    with pytest.raises(ValueError, match="regular file"):
+        strict_json_load_file(reg_file)
+    monkeypatch.undo()
+
+    # (e) Double CancelledError on call_tool_async consumes failing commit task exception via done_callback
+    async def _run_double_cancel():
+        loop = asyncio.get_running_loop()
+        unretrieved = []
+        orig_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: unretrieved.append(ctx))
+        try:
+            chain = tmp_path / "double_cancel.jsonl"
+            gate = VeritasToolGate(str(chain), privkey=AUTHOR_SK, require_signed_precommit=True)
+            commit_started = asyncio.Event()
+
+            async def _failing_commit(*_a, **_kw):
+                commit_started.set()
+                await asyncio.sleep(0.05)
+                raise RuntimeError("simulated post-cancel commit failure")
+
+            monkeypatch.setattr(gate, "_commit_outcome_async", _failing_commit)
+
+            async def _slow_tool():
+                await asyncio.sleep(10)
+
+            task = asyncio.create_task(
+                gate.call_tool_async("slow", _slow_tool, hypothesis="h", falsifier="f")
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await commit_started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.1)
+            assert unretrieved == []
+        finally:
+            loop.set_exception_handler(orig_handler)
+
+    asyncio.run(_run_double_cancel())

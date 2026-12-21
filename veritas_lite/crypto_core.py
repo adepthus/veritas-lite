@@ -20,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import sys
 
 _LOG = logging.getLogger(__name__)
 
@@ -66,11 +65,15 @@ def _ensure_native_embit_secp256k1() -> None:
     """Fail closed if embit silently fell back to non-constant-time py_secp256k1."""
     if os.environ.get("VERITAS_ALLOW_PY_SECP256K1") == "1":
         return
-    if "embit.util.py_secp256k1" in sys.modules or "embit.util.ctypes_secp256k1" not in sys.modules:
-        raise RuntimeError(
-            "Native libsecp256k1 required; embit fell back to non-constant-time py_secp256k1 "
-            "(set VERITAS_ALLOW_PY_SECP256K1=1 only for testing)"
-        )
+    from embit.util import secp256k1 as _embit_secp
+
+    for _fn_name in ("ec_pubkey_parse", "schnorrsig_sign", "schnorrsig_verify"):
+        _fn = getattr(_embit_secp, _fn_name, None)
+        if getattr(_fn, "__module__", "") != "embit.util.ctypes_secp256k1":
+            raise RuntimeError(
+                "Native libsecp256k1 required; embit fell back to non-constant-time py_secp256k1 "
+                "(set VERITAS_ALLOW_PY_SECP256K1=1 only for testing)"
+            )
 
 
 def xonly_pubkey_from_privkey(privkey) -> bytes:
