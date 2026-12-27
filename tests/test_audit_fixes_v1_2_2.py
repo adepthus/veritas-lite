@@ -1104,27 +1104,34 @@ def test_followup_audit_fixes_pqc_json_and_double_cancel(tmp_path: Path, monkeyp
             chain = tmp_path / "double_cancel.jsonl"
             gate = VeritasToolGate(str(chain), privkey=AUTHOR_SK, require_signed_precommit=True)
             commit_started = asyncio.Event()
+            commit_finished = asyncio.Event()
+            tool_started = asyncio.Event()
 
             async def _failing_commit(*_a, **_kw):
                 commit_started.set()
-                await asyncio.sleep(0.05)
-                raise RuntimeError("simulated post-cancel commit failure")
+                try:
+                    await asyncio.sleep(0.05)
+                    raise RuntimeError("simulated post-cancel commit failure")
+                finally:
+                    commit_finished.set()
 
             monkeypatch.setattr(gate, "_commit_outcome_async", _failing_commit)
 
             async def _slow_tool():
+                tool_started.set()
                 await asyncio.sleep(10)
 
             task = asyncio.create_task(
                 gate.call_tool_async("slow", _slow_tool, hypothesis="h", falsifier="f")
             )
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(tool_started.wait(), timeout=5.0)
             task.cancel()
-            await commit_started.wait()
+            await asyncio.wait_for(commit_started.wait(), timeout=5.0)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await task
-            await asyncio.sleep(0.1)
+                await asyncio.wait_for(task, timeout=5.0)
+            await asyncio.wait_for(commit_finished.wait(), timeout=5.0)
+            await asyncio.sleep(0.05)
             assert unretrieved == []
         finally:
             loop.set_exception_handler(orig_handler)
