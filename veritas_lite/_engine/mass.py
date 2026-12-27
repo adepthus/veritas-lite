@@ -66,7 +66,7 @@ class EpistemicMass:
             "params_version": comp.get("params_version", IRREVERSIBILITY_PARAMS_V1.version),
             "depth_convention": DEPTH_CONVENTION,
             "confirmations_btc": int(comp.get("confirmations_btc", 0)),
-            "confirmations_xtb": int(comp.get("confirmations_xtb", 0)),
+            "confirmations_xbt": int(comp.get("confirmations_xbt", comp.get("confirmations_xtb", 0))),
             "dual_rail_final": bool(comp.get("dual_rail_final", False)),
             "fee_sats": int(comp.get("fee_sats", 0)),
             "fidelity_bond_sats": int(comp.get("fidelity_bond_sats", 0)),
@@ -101,24 +101,42 @@ class EpistemicMass:
         return format_epistemic_mass_report(self)
 
 
+def _resolve_xbt_alias(xbt_val: Any, xtb_val: Any, *, default: Any, label: str) -> Any:
+    """Resolve canonical `*_xbt` parameter with backward-compatible legacy `*_xtb` alias."""
+    if xtb_val is None:
+        return xbt_val
+    if xbt_val != default and xbt_val != xtb_val:
+        raise ValueError(
+            f"Conflicting {label}_xbt={xbt_val!r} and legacy {label}_xtb={xtb_val!r}"
+        )
+    return xtb_val
+
+
 def compute_irreversibility_mass(
     *,
     confirmations_btc: int = 0,
-    confirmations_xtb: int = 0,
+    confirmations_xbt: int = 0,
     anchor_height_btc: Optional[int] = None,
     tip_height_btc: Optional[int] = None,
-    anchor_height_xtb: Optional[int] = None,
-    tip_height_xtb: Optional[int] = None,
+    anchor_height_xbt: Optional[int] = None,
+    tip_height_xbt: Optional[int] = None,
     dual_rail_final: bool = False,
     fee_sats: int = 0,
     fidelity_bond_sats: int = 0,
     params: IrreversibilityParams = IRREVERSIBILITY_PARAMS_V1,
+    confirmations_xtb: Optional[int] = None,
+    anchor_height_xtb: Optional[int] = None,
+    tip_height_xtb: Optional[int] = None,
 ) -> Tuple[float, Dict[str, Any]]:
     """Compute M_irreversibility in [0, inf) from observed chain depth and cost.
 
     Depth convention: delta_h = max(0, h_tip - h_anchor).
     Measures revision cost of the public commitment ONLY; zero information on truth.
     """
+    eff_conf_xbt = _resolve_xbt_alias(confirmations_xbt, confirmations_xtb, default=0, label="confirmations")
+    eff_anchor_xbt = _resolve_xbt_alias(anchor_height_xbt, anchor_height_xtb, default=None, label="anchor_height")
+    eff_tip_xbt = _resolve_xbt_alias(tip_height_xbt, tip_height_xtb, default=None, label="tip_height")
+
     def _depth(delta_h: int, anchor_h: Optional[int], tip_h: Optional[int]) -> int:
         delta_h = max(0, int(delta_h or 0))
         if delta_h == 0 and anchor_h is not None and tip_h is not None and int(anchor_h) > 0:
@@ -126,7 +144,7 @@ def compute_irreversibility_mass(
         return delta_h
 
     conf_b = _depth(confirmations_btc, anchor_height_btc, tip_height_btc)
-    conf_a = _depth(confirmations_xtb, anchor_height_xtb, tip_height_xtb)
+    conf_a = _depth(eff_conf_xbt, eff_anchor_xbt, eff_tip_xbt)
     fees = max(0, int(fee_sats or 0))
     bond = max(0, int(fidelity_bond_sats or 0))
     is_dual = bool(dual_rail_final)
@@ -142,7 +160,7 @@ def compute_irreversibility_mass(
     details = {
         "params_version": params.version,
         "confirmations_btc": conf_b,
-        "confirmations_xtb": conf_a,
+        "confirmations_xbt": conf_a,
         "dual_rail_final": is_dual,
         "fee_sats": fees,
         "fidelity_bond_sats": bond,
@@ -183,13 +201,23 @@ def verify_irreversibility_score(irrev: Dict[str, Any], *, tolerance: float = 1e
     raw_c_btc = irrev.get("confirmations_btc")
     if type(raw_c_btc) is not int or raw_c_btc < 0:
         return ["epistemic_mass.m_irreversibility: confirmations_btc must be a non-negative integer"]
-    if "confirmations_xtb" in irrev:
+    has_xbt = "confirmations_xbt" in irrev
+    has_xtb = "confirmations_xtb" in irrev
+    c_xbt = 0
+    if has_xbt:
+        raw_c_xbt = irrev.get("confirmations_xbt")
+        if type(raw_c_xbt) is not int or raw_c_xbt < 0:
+            return ["epistemic_mass.m_irreversibility: confirmations_xbt must be a non-negative integer"]
+        c_xbt = raw_c_xbt
+    if has_xtb:
         raw_c_xtb = irrev.get("confirmations_xtb")
         if type(raw_c_xtb) is not int or raw_c_xtb < 0:
             return ["epistemic_mass.m_irreversibility: confirmations_xtb must be a non-negative integer"]
-        c_xtb = raw_c_xtb
-    else:
-        c_xtb = 0
+        if has_xbt and raw_c_xtb != c_xbt:
+            return [
+                f"epistemic_mass.m_irreversibility: conflicting confirmations_xbt={c_xbt} and legacy confirmations_xtb={raw_c_xtb}"
+            ]
+        c_xbt = raw_c_xtb
     raw_fee = irrev.get("fee_sats")
     if type(raw_fee) is not int or raw_fee < 0:
         return ["epistemic_mass.m_irreversibility: fee_sats must be a non-negative integer"]
@@ -202,7 +230,7 @@ def verify_irreversibility_score(irrev: Dict[str, Any], *, tolerance: float = 1e
 
     expected_score, _ = compute_irreversibility_mass(
         confirmations_btc=c_btc,
-        confirmations_xtb=c_xtb,
+        confirmations_xbt=c_xbt,
         dual_rail_final=raw_dual,
         fee_sats=fee_s,
         fidelity_bond_sats=bond_s,
@@ -220,11 +248,11 @@ def verify_irreversibility_score(irrev: Dict[str, Any], *, tolerance: float = 1e
 def compute_epistemic_mass(
     *,
     confirmations_btc: int = 0,
-    confirmations_xtb: int = 0,
+    confirmations_xbt: int = 0,
     anchor_height_btc: Optional[int] = None,
     tip_height_btc: Optional[int] = None,
-    anchor_height_xtb: Optional[int] = None,
-    tip_height_xtb: Optional[int] = None,
+    anchor_height_xbt: Optional[int] = None,
+    tip_height_xbt: Optional[int] = None,
     dual_rail_final: bool = False,
     fee_sats: int = 0,
     fidelity_bond_sats: int = 0,
@@ -236,18 +264,24 @@ def compute_epistemic_mass(
     content_sha256: Optional[str] = None,
     claimant_pqc_pubkeys: Optional[Sequence[str]] = None,
     require_pqc: bool = False,
+    confirmations_xtb: Optional[int] = None,
+    anchor_height_xtb: Optional[int] = None,
+    tip_height_xtb: Optional[int] = None,
 ) -> EpistemicMass:
     """Compute canonical two-component Epistemic Mass M_E = (M_irreversibility, M_verifiability)."""
     irrev_score, irrev_details = compute_irreversibility_mass(
         confirmations_btc=confirmations_btc,
-        confirmations_xtb=confirmations_xtb,
+        confirmations_xbt=confirmations_xbt,
         anchor_height_btc=anchor_height_btc,
         tip_height_btc=tip_height_btc,
-        anchor_height_xtb=anchor_height_xtb,
-        tip_height_xtb=tip_height_xtb,
+        anchor_height_xbt=anchor_height_xbt,
+        tip_height_xbt=tip_height_xbt,
         dual_rail_final=dual_rail_final,
         fee_sats=fee_sats,
         fidelity_bond_sats=fidelity_bond_sats,
+        confirmations_xtb=confirmations_xtb,
+        anchor_height_xtb=anchor_height_xtb,
+        tip_height_xtb=tip_height_xtb,
     )
     v_state, mechanism, evidence_ref, notice = resolve_verifiability_state(
         verifiability_state=verifiability_state,

@@ -574,6 +574,9 @@ def test_iter4_m3_strict_types_evidence_claimant_scheme_and_pqc_pk_binding():
         ("confirmations_btc", 10.9),
         ("fee_sats", "1000"),
         ("fidelity_bond_sats", True),
+        ("confirmations_xbt", 1.5),
+        ("confirmations_xbt", "2"),
+        ("confirmations_xbt", True),
         ("confirmations_xtb", 1.5),
         ("confirmations_xtb", "2"),
         ("confirmations_xtb", True),
@@ -789,7 +792,7 @@ def test_iter4_m4_robot_supervisor_persisted_state_and_dual_rail_fail_closed(tmp
     # dual_rail.validate_dual_rail_final_l1 must cleanly reject bool/float/str fee_sats in errs
     l1 = build_dual_rail_final_l1(
         btc_txid="12" * 32,
-        xtb_txid="34" * 32,
+        xbt_txid="34" * 32,
         op_return_payload=b"dual-rail-iter4",
     )
     assert validate_dual_rail_final_l1(l1)[0] == []
@@ -798,9 +801,9 @@ def test_iter4_m4_robot_supervisor_persisted_state_and_dual_rail_fail_closed(tmp
         mut_btc["btc_notary"]["fee_sats"] = bad_fee
         assert validate_dual_rail_final_l1(mut_btc)[0], f"Accepted btc fee_sats={bad_fee!r}"
 
-        mut_xtb = copy.deepcopy(l1)
-        mut_xtb["xtb_protect"]["fee_sats"] = bad_fee
-        assert validate_dual_rail_final_l1(mut_xtb)[0], f"Accepted xtb fee_sats={bad_fee!r}"
+        mut_xbt = copy.deepcopy(l1)
+        mut_xbt["xbt_protect"]["fee_sats"] = bad_fee
+        assert validate_dual_rail_final_l1(mut_xbt)[0], f"Accepted xbt fee_sats={bad_fee!r}"
 
 
 def test_iter4_low_flight_recorder_bool_index_and_agent_gate_type_escape():
