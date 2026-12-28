@@ -1137,3 +1137,202 @@ def test_followup_audit_fixes_pqc_json_and_double_cancel(tmp_path: Path, monkeyp
             loop.set_exception_handler(orig_handler)
 
     asyncio.run(_run_double_cancel())
+
+
+# =============================================================================
+# PRE-LAUNCH SOAK BACKPORT (1a + 3): Manifest Symlink/Strict-Tree & Safe CLI Secrets
+# =============================================================================
+
+def _try_symlink_soak(src: Path, dst: Path, *, target_is_directory: bool = False) -> bool:
+    try:
+        os.symlink(str(src), str(dst), target_is_directory=target_is_directory)
+        return True
+    except OSError:
+        return False
+
+
+def test_soak_backport_manifest_symlinks_before_skip_and_strict_tree(tmp_path: Path):
+    from veritas_lite.veritas_manifest import (
+        build_manifest,
+        main as manifest_cli_main,
+        write_manifest,
+    )
+
+    model_dir = tmp_path / "llm_model"
+    model_dir.mkdir()
+    (model_dir / "weights.safetensors").write_bytes(b"weights-v1")
+    (model_dir / "config.json").write_text('{"arch": "llama"}\n', encoding="utf-8")
+
+    m_path = tmp_path / "model.manifest.json"
+    baseline = build_manifest(str(model_dir))
+    write_manifest(baseline, str(m_path))
+
+    # 1. Default mode skips real .pyc / __pycache__ for v1.2.2 desktop compatibility,
+    #    while --strict-tree / strict_no_bytecode=True fails closed on .pyc/.pyo/__pycache__
+    for bc_name in ("evil.pyc", "evil.pyo"):
+        rogue_bc = model_dir / bc_name
+        rogue_bc.write_bytes(b"\x00\x00bytecode")
+        assert build_manifest(str(model_dir))["root_sha256"] == baseline["root_sha256"]
+        with pytest.raises(ValueError, match="(?i)bytecode"):
+            build_manifest(str(model_dir), strict_no_bytecode=True)
+        assert manifest_cli_main([str(model_dir), "--check", str(m_path), "--strict-tree"]) != 0
+        rogue_bc.unlink()
+
+    pycache = model_dir / "__pycache__"
+    pycache.mkdir()
+    (pycache / "mod.cpython-312.pyc").write_bytes(b"\x00\x00")
+    assert build_manifest(str(model_dir))["root_sha256"] == baseline["root_sha256"]
+    with pytest.raises(ValueError, match="(?i)bytecode|__pycache__"):
+        build_manifest(str(model_dir), strict_no_bytecode=True)
+    assert manifest_cli_main([str(model_dir), "--check", str(m_path), "--strict-tree"]) != 0
+    (pycache / "mod.cpython-312.pyc").unlink()
+    pycache.rmdir()
+
+    # 2. Symlinks fail closed BY DEFAULT — including symlinks named *.pyc, __pycache__, or .git!
+    outside = tmp_path / "outside_payload.py"
+    outside.write_text("print('pwned')\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "hook.py").write_text("x = 1\n", encoding="utf-8")
+
+    evil_link = model_dir / "modeling_evil.py"
+    if not _try_symlink_soak(outside, evil_link):
+        pytest.skip("OS environment does not permit creating symlinks")
+
+    with pytest.raises(ValueError, match="(?i)symlink"):
+        build_manifest(str(model_dir))
+    assert manifest_cli_main([str(model_dir), "--check", str(m_path)]) != 0
+    assert build_manifest(str(model_dir), reject_symlinks=False)["root_sha256"] == baseline["root_sha256"]
+    assert manifest_cli_main([str(model_dir), "--check", str(m_path), "--allow-symlinks"]) == 0
+    evil_link.unlink()
+
+    # Symlink named sneaky.pyc MUST still fail closed by default (checked before _skip_file_name)
+    sym_pyc = model_dir / "sneaky.pyc"
+    assert _try_symlink_soak(outside, sym_pyc)
+    with pytest.raises(ValueError, match="(?i)symlink"):
+        build_manifest(str(model_dir))
+    assert manifest_cli_main([str(model_dir), "--check", str(m_path)]) != 0
+    sym_pyc.unlink()
+
+    # Symlink directories (including __pycache__ and .git) MUST fail closed by default
+    for dname in ("custom_code", "__pycache__", ".git"):
+        sym_dir = model_dir / dname
+        assert _try_symlink_soak(outside_dir, sym_dir, target_is_directory=True)
+        with pytest.raises(ValueError, match="(?i)symlink"):
+            build_manifest(str(model_dir))
+        assert manifest_cli_main([str(model_dir), "--check", str(m_path)]) != 0
+        sym_dir.unlink()
+
+    # write_manifest rejects symlink output destination
+    out_link = tmp_path / "out_manifest_link.json"
+    assert _try_symlink_soak(outside, out_link)
+    with pytest.raises(OSError, match="(?i)symlink"):
+        write_manifest(baseline, str(out_link))
+
+
+def test_soak_backport_safe_cli_secret_loading_and_argv_warnings(tmp_path: Path, monkeypatch, capsys):
+    import stat as _stat
+    from veritas_lite.crypto_core import derive_veritas_signing_key
+
+    content = tmp_path / "doc.txt"
+    content.write_text("soak secret payload\n", encoding="utf-8")
+
+    # 1. keygen --out -> bundle --privkey-file (zero secrets in argv)
+    key_json = tmp_path / "agent_key.json"
+    assert cli_main(["keygen", "--out", str(key_json)]) == 0
+    capsys.readouterr()
+    key_doc = json.loads(key_json.read_text(encoding="utf-8"))
+    pub_hex = key_doc["pubkey_xonly"]
+    priv_hex = key_doc["privkey_hex"]
+
+    b_from_json = tmp_path / "from_json.bundle.json"
+    assert cli_main([
+        "bundle", "--content", str(content), "--privkey-file", str(key_json), "--out", str(b_from_json),
+    ]) == 0
+    assert "WARNING:" not in capsys.readouterr().err
+    assert cli_main([
+        "verify", str(b_from_json), "--content", str(content), "--require-envelope-signature", "--expected-pubkey", pub_hex,
+    ]) == 0
+
+    # 2. step --privkey-file - (stdin) & bundle --privkey-env
+    chain_path = tmp_path / "flight.jsonl"
+    monkeypatch.setattr("sys.stdin", io.StringIO(priv_hex + "\n"))
+    assert cli_main([
+        "step", "--chain", str(chain_path),
+        "--hypothesis", "stdin key", "--falsifier", "verify fails",
+        "--input-text", "in", "--procedure-text", "proc", "--output-text", "out",
+        "--privkey-file", "-",
+    ]) == 0
+    ok_c, cnt_c, _ = verify_chain_jsonl(str(chain_path), require_signatures=True, expected_pubkey=pub_hex)
+    assert ok_c and cnt_c == 1
+
+    monkeypatch.setenv("TEST_SOAK_SK", priv_hex)
+    b_from_env = tmp_path / "from_env.bundle.json"
+    assert cli_main([
+        "bundle", "--content", str(content), "--privkey-env", "TEST_SOAK_SK", "--out", str(b_from_env),
+    ]) == 0
+    assert cli_main([
+        "verify", str(b_from_env), "--content", str(content), "--require-envelope-signature", "--expected-pubkey", pub_hex,
+    ]) == 0
+
+    # 3. keygen --derive-from-seed-file (raw hex, JSON, stdin) & --derive-from-seed-env
+    seed_hex = "05" * 32
+    expected_der = derive_veritas_signing_key(bytes.fromhex(seed_hex), role=1, index=2, include_secret=True)
+    seed_file = tmp_path / "seed.hex"
+    seed_file.write_text(seed_hex + "\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(seed_file, 0o600)
+    capsys.readouterr()
+    assert cli_main(["keygen", "--derive-from-seed-file", str(seed_file), "--role", "1", "--index", "2", "--json"]) == 0
+    cap_sf = capsys.readouterr()
+    assert json.loads(cap_sf.out)["pubkey_xonly"] == expected_der["pubkey_xonly"]
+    assert "WARNING:" not in cap_sf.err
+
+    seed_json = tmp_path / "seed.json"
+    seed_json.write_text(json.dumps({"seed_hex": seed_hex}), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(seed_json, 0o600)
+    assert cli_main(["keygen", "--derive-from-seed-file", str(seed_json), "--role", "1", "--index", "2", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pubkey_xonly"] == expected_der["pubkey_xonly"]
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(seed_hex + "\n"))
+    assert cli_main(["keygen", "--derive-from-seed-file", "-", "--role", "1", "--index", "2", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pubkey_xonly"] == expected_der["pubkey_xonly"]
+
+    monkeypatch.setenv("TEST_SOAK_SEED", seed_hex)
+    assert cli_main(["keygen", "--derive-from-seed-env", "TEST_SOAK_SEED", "--role", "1", "--index", "2", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pubkey_xonly"] == expected_der["pubkey_xonly"]
+
+    # 4. Dual source conflict fails closed; legacy --*-hex emits stderr WARNING
+    assert cli_main([
+        "bundle", "--content", str(content), "--privkey-hex", priv_hex, "--privkey-file", str(key_json),
+        "--out", str(tmp_path / "conflict.json"),
+    ]) != 0
+    assert cli_main(["keygen", "--derive-from-seed-hex", seed_hex, "--derive-from-seed-file", str(seed_file)]) != 0
+    capsys.readouterr()
+
+    assert cli_main([
+        "bundle", "--content", str(content), "--privkey-hex", priv_hex, "--out", str(tmp_path / "warn.json"),
+    ]) == 0
+    assert "WARNING:" in capsys.readouterr().err
+
+    assert cli_main(["keygen", "--derive-from-seed-hex", seed_hex, "--role", "1", "--index", "2", "--json"]) == 0
+    assert "WARNING:" in capsys.readouterr().err
+
+    # 5. Symlink key/seed files and open POSIX perms (0644) fail closed
+    key_link = tmp_path / "key_link.json"
+    if _try_symlink_soak(key_json, key_link):
+        assert cli_main(["bundle", "--content", str(content), "--privkey-file", str(key_link), "--out", str(tmp_path / "s.json")]) != 0
+        assert cli_main(["keygen", "--out", str(key_link)]) != 0
+        assert cli_main(["keygen", "--derive-from-seed-file", str(key_link)]) != 0
+
+    real_stat = os.stat
+
+    class _FakeStat:
+        def __init__(self, st):
+            self.st_size = st.st_size
+            self.st_mode = _stat.S_IFREG | 0o644
+
+    monkeypatch.setattr("veritas_lite.cli.os.name", "posix", raising=False)
+    monkeypatch.setattr("veritas_lite.cli.os.stat", lambda p, *a, **kw: _FakeStat(real_stat(p, *a, **kw)))
+    assert cli_main(["bundle", "--content", str(content), "--privkey-file", str(key_json), "--out", str(tmp_path / "open.json")]) != 0

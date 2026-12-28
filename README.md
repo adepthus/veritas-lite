@@ -97,18 +97,21 @@ Works with both synchronous functions and `async def` MCP / LangGraph tool handl
 veritas-lite keygen --pqc --out publisher_key.json
 
 # 2. Freeze the model directory (safetensors/GGUF + tokenizer + config) into a manifest
-veritas-lite manifest ./my-open-weight-model -o model_manifest.json --print-root
+#    (rejects symlinks & reparse points by default; --strict-tree also rejects .pyc/.pyo/__pycache__)
+veritas-lite manifest ./my-open-weight-model --strict-tree -o model_manifest.json --print-root
 
-# 3. Sign a two-layer v2 provenance bundle over the manifest
+# 3. Sign a two-layer v2 provenance bundle over the manifest (reads 0600 keyfile; zero secrets in argv)
 veritas-lite bundle \
   --content model_manifest.json \
   --out model_bundle.json \
   --claim "Open-weight release v1.0 (weights + tokenizer + chat_template)" \
-  --privkey-hex "<BIP340_PRIVKEY_HEX>" \
-  --pqc-privkey-hex "<SLH_DSA_PRIVKEY_HEX>"
+  --privkey-file publisher_key.json \
+  --pqc-privkey-file publisher_key.json
 
 # 4. Pre-inference fail-closed verification on the deployment host (zero network calls)
-veritas-lite manifest ./my-open-weight-model --check model_manifest.json
+#    (for SETTLED_* / CHALLENGED third-party audits, also pin --expected-verifier-pubkey
+#     and --expected-verifier-pqc-pubkey to prevent single-actor Sybil verifier keys)
+veritas-lite manifest ./my-open-weight-model --strict-tree --check model_manifest.json
 veritas-lite gate \
   --bundle model_bundle.json \
   --content model_manifest.json \
@@ -135,7 +138,7 @@ veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RE
    - **Layer 1 (Author's Immutable Commitment):** BIP-340 Schnorr signs the canonical JSON of `{schema, created_at, content_sha256, content_blake2b, content_name, identity, seal, ai_claim}` and defines `bundle_digest = SHA-256(...)`. Mutating `ai_claim`, `created_at`, `content_name`, `seal`, or `identity` invalidates the signature fail-closed.
    - **Layer 2 (Post-Signing External State):** `l1`, `l2`, and `epistemic_mass` evolve independently alongside the author's signature — so Bitcoin confirmation growth (0 → 6+ blocks) and later external oracle/consensus verdicts never break the author's signature.
    - Use `--require-envelope-signature` to reject legacy content-hash-only signatures.
-   - **Default `v1` vs Optional Hybrid `v2` (`[pqc]`):** Default `veritas/bundle-sig/v1` signs with `BIP-340` Schnorr only and is **not** resistant to Shor's algorithm; optional `[pqc]` hybrid `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`, `7,856 B` signatures) is enforced fail-closed only under `--require-pqc` (`require_pqc=True`), and can be created via `veritas-lite keygen --pqc` / `bundle --pqc-privkey-hex`. See [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md).
+   - **Default `v1` vs Optional Hybrid `v2` (`[pqc]`):** Default `veritas/bundle-sig/v1` signs with `BIP-340` Schnorr only and is **not** resistant to Shor's algorithm; optional `[pqc]` hybrid `veritas/bundle-sig/v2` (`BIP-340` + NIST FIPS 205 `SLH-DSA-SHA2-128s`, `7,856 B` signatures) is enforced fail-closed only under `--require-pqc` (`require_pqc=True`), and can be created via `veritas-lite keygen --pqc --out key.json` / `bundle --privkey-file key.json --pqc-privkey-file key.json`. See [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md).
 2. **Orthogonal Epistemic Mass `M_E = (M_irreversibility, M_verifiability)`**
    - `M_irreversibility` is a parameterized ordering index of public commitment revision cost (confirmations, fees, bond). Its `score` is **deterministically recomputed** during verification (`SCORE_MISMATCH` on tampering). It is **not** a physical unit and carries strictly zero information about semantic truth (`dM_verifiability / dM_irreversibility = 0`).
    - `M_verifiability` is a discrete state: `UNVERIFIED`, `CHALLENGED`, `SETTLED_BY_ORACLE`, or `SETTLED_BY_CONSENSUS`.
@@ -177,15 +180,15 @@ veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RE
 
 | Command | Purpose |
 |---|---|
-| `veritas-lite keygen` | Generate CSPRNG or derive (`m/8374'/0'/<account>'/<role>/<index>`) raw untweaked BIP-340 signing keypair (`bip340-untweaked-xonly`; `chmod 0600` with `--out`; optional `--pqc` adds `[pqc]` FIPS 205 `SLH-DSA-SHA2-128s`) |
-| `veritas-lite step` | Seal a causal agent step (stateless or append+fsync to `--chain` JSONL, optional BIP-340 signature) |
+| `veritas-lite keygen` | Generate CSPRNG or derive (`m/8374'/0'/<account>'/<role>/<index>` via `--derive-from-seed-file`/`--derive-from-seed-env`) raw untweaked BIP-340 signing keypair (`bip340-untweaked-xonly`; `chmod 0600` with `--out`; optional `--pqc` adds `[pqc]` FIPS 205 `SLH-DSA-SHA2-128s`) |
+| `veritas-lite step` | Seal a causal agent step (stateless or append+fsync to `--chain` JSONL, optional BIP-340 signature via `--privkey-file`/`--privkey-env`) |
 | `veritas-lite verify-chain` | Fail-closed audit of an Agent Flight Recorder JSONL chain (detects 1-byte tamper, rollback, skipped step, self-certification) |
-| `veritas-lite manifest` | Freeze or verify a directory tree into deterministic `veritas_manifest_v1` (`root_sha256`) |
-| `veritas-lite bundle` | Build a `veritas_ai_bundle_v1` JSON with two-component `epistemic_mass` and optional BIP-340 (`--privkey-hex`) or hybrid v2 (`--pqc-privkey-hex`) signature |
-| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, canonical `M_E`, `--require-pqc`, and `--expected-pubkey` / `--expected-pqc-pubkey` |
-| `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--require-pqc`; `--expected-pubkey` / `--expected-pqc-pubkey`; `--legacy-pl-check` for archived Polish scripts) |
+| `veritas-lite manifest` | Freeze or verify a directory tree into deterministic `veritas_manifest_v1` (`root_sha256`; fails closed by default on symlinks/reparse points; `--strict-tree` also rejects `.pyc`/`.pyo` and `__pycache__`) |
+| `veritas-lite bundle` | Build a `veritas_ai_bundle_v1` JSON with two-component `epistemic_mass` and optional BIP-340 (`--privkey-file`/`--privkey-env`) or hybrid v2 (`--pqc-privkey-file`/`--pqc-privkey-env`) signature |
+| `veritas-lite verify` | Fail-closed verification of bundle structure, live content bytes, `seal_id`, Schnorr signature, identity alias/key_type, canonical `M_E`, `--require-pqc`, `--expected-pubkey`/`--expected-pqc-pubkey`, and `--expected-verifier-pubkey`/`--expected-verifier-pqc-pubkey` |
+| `veritas-lite check` | Offline `CHECK-V1` auditor (`OK` / `FAIL`, single machine-readable stderr token; `--require-pqc`; `--expected-pubkey`/`--expected-pqc-pubkey`; `--expected-verifier-pubkey`/`--expected-verifier-pqc-pubkey`; `--legacy-pl-check` for archived Polish scripts) |
 | `veritas-lite receipt` | Generate a one-page Markdown Human Receipt for auditors |
-| `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes; `--require-pqc`; `--expected-pubkey` / `--expected-pqc-pubkey`) |
+| `veritas-lite gate` | CI Integrity Gate wrapper (exit `0` iff bundle matches live content bytes; `--require-pqc`; `--expected-pubkey`/`--expected-pqc-pubkey`; `--expected-verifier-pubkey`/`--expected-verifier-pqc-pubkey`) |
 | `veritas-lite batch` | Batch verified flight-recorder steps, bundles, or SHA-256 digests into one RFC 6962 `veritas_epoch_batch_v1` Merkle epoch (optional `--require-pqc`) |
 | `veritas-lite verify-batch` | Fail-closed verification of a `veritas_epoch_batch_v1` JSON file (and optional `--leaf` inclusion check) |
 | `veritas-lite op-return` | Build canonical Bitcoin Mainnet `OP_RETURN` scriptPubKey (`<= 80 B` payload or `--epoch-root <64hex>` for `37 B` `VRT1` epoch script) |
@@ -200,7 +203,7 @@ veritas-lite receipt model_bundle.json --content model_manifest.json -o MODEL_RE
 - **Specification (CC-BY-4.0):** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
 - **Quantum Threat Matrix & Hybrid `v2`:** [docs/QUANTUM_THREAT_MATRIX.md](docs/QUANTUM_THREAT_MATRIX.md)
 - **Verifiable Streaming & Equivocation Proofs:** [docs/STREAMING_V1.md](docs/STREAMING_V1.md)
-- **Formal Verification (Lean 4):** [formal/README.md](formal/README.md) (35 constructive state-machine theorems, `0 sorry`, `0 Classical.choice`, `zero Mathlib`)
+- **Formal Verification (Lean 4):** [formal/README.md](formal/README.md) (45 constructive state-machine theorems covering `v1` + `v1.2.2` invariants, `0 sorry`, `0 Classical.choice`, `zero Mathlib`)
 - **AI Safety 1-Pager:** [docs/AI_SAFETY_ONE_PAGER.md](docs/AI_SAFETY_ONE_PAGER.md)
 - **Project Origin:** [ORIGIN.md](ORIGIN.md)
 - **Test Suite:** `pytest -v` (enforces zero-GUI AST isolation, fail-closed invariants, Anti-Self-Certification, persistent flight recorder, `CHECK-V1` golden vectors, and end-to-end CLI/demo execution)

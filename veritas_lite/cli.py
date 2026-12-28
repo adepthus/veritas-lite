@@ -24,12 +24,13 @@ import argparse
 import json
 import os
 import secrets
+import stat
 import sys
 from typing import Optional
 
 from . import __version__
-from ._file_lock import fsync_parent_dir
-from ._json_strict import strict_json_load_file
+from ._file_lock import fsync_parent_dir, reject_symlink_path
+from ._json_strict import strict_json_load_file, strict_json_loads
 from .crypto_core import (
     derive_veritas_signing_key,
     generate_signing_keypair,
@@ -53,6 +54,116 @@ from .veritas_iteration_loop import (
 from .veritas_manifest import main as manifest_main
 
 
+_MAX_CLI_KEY_FILE_BYTES = 4096
+
+
+def _parse_secret_hex_material(
+    raw_text: str,
+    *,
+    expected_bytes: Optional[int] = None,
+    min_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    json_field: str,
+    label: str,
+) -> bytes:
+    text = raw_text.strip()
+    if not text:
+        raise ValueError(f"{label} is empty")
+    if text.startswith("{"):
+        doc = strict_json_loads(text, max_bytes=_MAX_CLI_KEY_FILE_BYTES)
+        if not isinstance(doc, dict) or not isinstance(doc.get(json_field), str):
+            raise ValueError(f"{label} JSON missing string field {json_field!r}")
+        text = doc[json_field].strip()
+    if text.startswith("0x") or text.startswith("0X"):
+        text = text[2:]
+    if expected_bytes is not None and len(text) != expected_bytes * 2:
+        raise ValueError(f"{label} must be {expected_bytes * 2} hex chars ({expected_bytes} bytes)")
+    raw = bytes.fromhex(text)
+    if min_bytes is not None and len(raw) < min_bytes:
+        raise ValueError(f"{label} must be at least {min_bytes} bytes (got {len(raw)})")
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise ValueError(f"{label} must be at most {max_bytes} bytes (got {len(raw)})")
+    return raw
+
+
+def _load_cli_secret(
+    hex_val: Optional[str],
+    file_path: Optional[str],
+    env_name: Optional[str],
+    *,
+    expected_bytes: Optional[int] = None,
+    min_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    json_field: str,
+    label: str,
+) -> Optional[bytes]:
+    sources = [s for s in (hex_val is not None, file_path is not None, env_name is not None) if s]
+    if not sources:
+        return None
+    if len(sources) > 1:
+        raise ValueError(f"Conflicting {label} sources: pass at most one of --*-hex, --*-file, or --*-env")
+    if hex_val is not None:
+        print(
+            f"WARNING: passing {label} via CLI --*-hex exposes secrets in shell history and process listings; "
+            "prefer --*-file (0600 or '-' stdin) or --*-env.",
+            file=sys.stderr,
+        )
+        return _parse_secret_hex_material(
+            hex_val,
+            expected_bytes=expected_bytes,
+            min_bytes=min_bytes,
+            max_bytes=max_bytes,
+            json_field=json_field,
+            label=label,
+        )
+    if env_name is not None:
+        var = env_name.strip()
+        if not var:
+            raise ValueError(f"{label} env var name cannot be empty")
+        val = os.environ.get(var)
+        if val is None or not val.strip():
+            raise ValueError(f"{label} environment variable {var!r} is unset or empty")
+        return _parse_secret_hex_material(
+            val,
+            expected_bytes=expected_bytes,
+            min_bytes=min_bytes,
+            max_bytes=max_bytes,
+            json_field=json_field,
+            label=label,
+        )
+    assert file_path is not None
+    if file_path == "-":
+        raw_text = sys.stdin.read(_MAX_CLI_KEY_FILE_BYTES + 1)
+        if len(raw_text.encode("utf-8")) > _MAX_CLI_KEY_FILE_BYTES:
+            raise ValueError(f"{label} stdin exceeds {_MAX_CLI_KEY_FILE_BYTES} bytes")
+        return _parse_secret_hex_material(
+            raw_text,
+            expected_bytes=expected_bytes,
+            min_bytes=min_bytes,
+            max_bytes=max_bytes,
+            json_field=json_field,
+            label=label,
+        )
+    safe_path = reject_symlink_path(file_path)
+    st = os.stat(safe_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} file must be a regular file: {safe_path!r}")
+    if os.name != "nt" and (st.st_mode & 0o077) != 0:
+        raise ValueError(f"{label} file permissions too open ({oct(st.st_mode & 0o777)}); expected 0600")
+    if st.st_size > _MAX_CLI_KEY_FILE_BYTES:
+        raise ValueError(f"{label} file exceeds {_MAX_CLI_KEY_FILE_BYTES} bytes")
+    with open(safe_path, "r", encoding="utf-8") as handle:
+        raw_text = handle.read(_MAX_CLI_KEY_FILE_BYTES + 1)
+    return _parse_secret_hex_material(
+        raw_text,
+        expected_bytes=expected_bytes,
+        min_bytes=min_bytes,
+        max_bytes=max_bytes,
+        json_field=json_field,
+        label=label,
+    )
+
+
 def _cmd_step(args) -> int:
     input_hex = args.input_sha256 or (sha256_hex(args.input_text) if args.input_text is not None else None)
     proc_hex = args.procedure_sha256 or (sha256_hex(args.procedure_text) if args.procedure_text is not None else None)
@@ -62,7 +173,14 @@ def _cmd_step(args) -> int:
         return 2
 
     try:
-        privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
+        privkey = _load_cli_secret(
+            args.privkey_hex,
+            getattr(args, "privkey_file", None),
+            getattr(args, "privkey_env", None),
+            expected_bytes=32,
+            json_field="privkey_hex",
+            label="privkey",
+        )
         expected_pub = xonly_pubkey_from_privkey(privkey).hex() if privkey else None
         if args.chain:
             step = append_step_jsonl(
@@ -90,7 +208,7 @@ def _cmd_step(args) -> int:
         ok = verify_chain([step], require_signatures=bool(privkey))
         print(f"OK step #{step.index} [{step.verifiability}] verified={ok} rolling_hash={step.rolling_hash}")
         return 0 if ok else 1
-    except (IterationLoopError, ValueError, TypeError) as exc:
+    except (IterationLoopError, OSError, ValueError, TypeError) as exc:
         print(f"FAIL step: {exc}", file=sys.stderr)
         return 1
 
@@ -115,20 +233,37 @@ def _cmd_manifest(args) -> int:
         argv.extend(["--check", args.check])
     for ex in args.exclude or []:
         argv.extend(["--exclude", ex])
+    if getattr(args, "allow_symlinks", False):
+        argv.append("--allow-symlinks")
+    if getattr(args, "strict_tree", False):
+        argv.append("--strict-tree")
     return manifest_main(argv)
 
 
 def _cmd_bundle(args) -> int:
     try:
-        pqc_hex = getattr(args, "pqc_privkey_hex", None)
-        if pqc_hex and not args.privkey_hex:
+        privkey = _load_cli_secret(
+            args.privkey_hex,
+            getattr(args, "privkey_file", None),
+            getattr(args, "privkey_env", None),
+            expected_bytes=32,
+            json_field="privkey_hex",
+            label="privkey",
+        )
+        pqc_privkey = _load_cli_secret(
+            getattr(args, "pqc_privkey_hex", None),
+            getattr(args, "pqc_privkey_file", None),
+            getattr(args, "pqc_privkey_env", None),
+            expected_bytes=64,
+            json_field="pqc_privkey_hex",
+            label="pqc_privkey",
+        )
+        if pqc_privkey is not None and privkey is None:
             print(
-                "FAIL bundle: --pqc-privkey-hex requires --privkey-hex for hybrid veritas/bundle-sig/v2",
+                "FAIL bundle: PQC signing requires a BIP-340 private key (--privkey-file/--privkey-env/--privkey-hex) for hybrid veritas/bundle-sig/v2",
                 file=sys.stderr,
             )
             return 1
-        privkey = bytes.fromhex(args.privkey_hex) if args.privkey_hex else None
-        pqc_privkey = bytes.fromhex(pqc_hex.strip()) if pqc_hex else None
         bundle = build_ai_bundle(
             content_path=args.content,
             ai_claim=args.claim or "",
@@ -265,11 +400,16 @@ def _cmd_op_return(args) -> int:
 
 def _cmd_keygen(args) -> int:
     try:
-        if args.derive_from_seed_hex is not None:
-            raw_seed = args.derive_from_seed_hex.strip()
-            if raw_seed.startswith("0x"):
-                raw_seed = raw_seed[2:]
-            seed_bytes = bytes.fromhex(raw_seed)
+        seed_bytes = _load_cli_secret(
+            args.derive_from_seed_hex,
+            getattr(args, "derive_from_seed_file", None),
+            getattr(args, "derive_from_seed_env", None),
+            min_bytes=16,
+            max_bytes=64,
+            json_field="seed_hex",
+            label="seed",
+        )
+        if seed_bytes is not None:
             key_doc = derive_veritas_signing_key(
                 seed_bytes,
                 account=args.account,
@@ -286,11 +426,16 @@ def _cmd_keygen(args) -> int:
             key_doc["pqc_alg"] = pqc_doc["pqc_alg"]
             key_doc["pqc_pubkey"] = pqc_doc["pqc_pubkey"]
             key_doc["pqc_privkey_hex"] = pqc_doc["pqc_privkey_hex"]
-    except (ValueError, TypeError, RuntimeError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
         print(f"FAIL keygen: {exc}", file=sys.stderr)
         return 1
 
     if args.out:
+        try:
+            reject_symlink_path(args.out)
+        except OSError as exc:
+            print(f"FAIL keygen: {exc}", file=sys.stderr)
+            return 1
         out_abs = os.path.abspath(args.out)
         parent = os.path.dirname(out_abs)
         tmp_path: Optional[str] = None
@@ -429,7 +574,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate or derive (m/8374') a raw untweaked BIP-340 Schnorr signing keypair",
     )
     keygen.add_argument("--out", help="Write keypair JSON to file (chmod 0600; omits secret from stdout)")
-    keygen.add_argument("--derive-from-seed-hex", help="Derive m/8374'/0'/<account>'/<role>/<index> from BIP-39 seed hex")
+    keygen.add_argument("--derive-from-seed-hex", help="Derive m/8374'/0'/<account>'/<role>/<index> from BIP-39 seed hex (deprecated: prefer --derive-from-seed-file/--derive-from-seed-env)")
+    keygen.add_argument("--derive-from-seed-file", help="Path to 0600 seed file (raw hex or JSON {'seed_hex': ...}), or '-' for stdin")
+    keygen.add_argument("--derive-from-seed-env", help="Environment variable name holding BIP-39 hex seed")
     keygen.add_argument("--account", type=int, default=0, help="Account index for m/8374' derivation (default: 0)")
     keygen.add_argument("--role", type=int, default=0, help="Role (0=author, 1=verifier, 2=challenger; default: 0)")
     keygen.add_argument("--index", type=int, default=0, help="Address/key index for m/8374' derivation (default: 0)")
@@ -447,7 +594,9 @@ def build_parser() -> argparse.ArgumentParser:
     step.add_argument("--input-text")
     step.add_argument("--procedure-text")
     step.add_argument("--output-text")
-    step.add_argument("--privkey-hex", help="Optional 32-byte hex secret for BIP-340 Schnorr signing")
+    step.add_argument("--privkey-hex", help="Optional 32-byte hex secret for BIP-340 signing (deprecated: prefer --privkey-file/--privkey-env)")
+    step.add_argument("--privkey-file", help="Path to 0600 keygen JSON or 64-hex key file, or '-' for stdin")
+    step.add_argument("--privkey-env", help="Environment variable name holding 64-hex BIP-340 secret")
     step.set_defaults(func=_cmd_step)
 
     vchain = sub.add_parser("verify-chain", help="Fail-closed audit of an Agent Flight Recorder JSONL chain")
@@ -462,14 +611,20 @@ def build_parser() -> argparse.ArgumentParser:
     man.add_argument("--print-root", action="store_true")
     man.add_argument("--check", metavar="MANIFEST")
     man.add_argument("--exclude", action="append", default=[])
+    man.add_argument("--allow-symlinks", action="store_true", help="Skip symlinks instead of failing closed")
+    man.add_argument("--strict-tree", action="store_true", help="Also fail closed on .pyc/.pyo files and __pycache__ dirs")
     man.set_defaults(func=_cmd_manifest)
 
     bundle = sub.add_parser("bundle", help="Write veritas_ai_bundle_v1 JSON")
     bundle.add_argument("--content", required=True)
     bundle.add_argument("--out", required=True)
     bundle.add_argument("--claim", default="")
-    bundle.add_argument("--privkey-hex", help="Optional 32-byte hex secret for BIP-340 Schnorr signing")
-    bundle.add_argument("--pqc-privkey-hex", help="Optional 64-byte hex SLH-DSA-SHA2-128s secret for hybrid veritas/bundle-sig/v2 (requires --privkey-hex)")
+    bundle.add_argument("--privkey-hex", help="Optional 32-byte hex secret for BIP-340 signing (deprecated: prefer --privkey-file/--privkey-env)")
+    bundle.add_argument("--privkey-file", help="Path to 0600 keygen JSON or 64-hex BIP-340 key file, or '-' for stdin")
+    bundle.add_argument("--privkey-env", help="Environment variable name holding 64-hex BIP-340 secret")
+    bundle.add_argument("--pqc-privkey-hex", help="Optional 64-byte hex SLH-DSA-SHA2-128s secret (deprecated: prefer --pqc-privkey-file/--pqc-privkey-env)")
+    bundle.add_argument("--pqc-privkey-file", help="Path to 0600 keygen JSON or 128-hex SLH-DSA-SHA2-128s key file, or '-' for stdin")
+    bundle.add_argument("--pqc-privkey-env", help="Environment variable name holding 128-hex SLH-DSA-SHA2-128s secret")
     bundle.set_defaults(func=_cmd_bundle)
 
     verify = sub.add_parser("verify", help="Fail-closed bundle verification (OK / FAIL)")

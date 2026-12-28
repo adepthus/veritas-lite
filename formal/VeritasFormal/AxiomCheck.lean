@@ -7,6 +7,7 @@
 import VeritasFormal.CheckV1
 import VeritasFormal.ToolGate
 import VeritasFormal.StreamV1
+import VeritasFormal.AuditV122
 
 namespace VeritasFormal
 
@@ -45,5 +46,15 @@ namespace VeritasFormal
 #print axioms non_vacuity_stream_v2_accepted
 #print axioms non_vacuity_stream_honest_close
 #print axioms non_vacuity_stream_equivocation_accepted
+#print axioms v2_dual_anti_self_certification
+#print axioms v2_allowlist_overlap_rejected
+#print axioms v2_pqc_pin_promotes_and_rejects_v1_downgrade
+#print axioms v2_sybil_key_blocked_by_allowlist
+#print axioms v2_pqc_sybil_key_blocked_by_allowlist
+#print axioms v2_settle_key_binding_anti_substitution_under_euf_cma
+#print axioms manifest_default_rejects_any_symlink_regardless_of_name
+#print axioms manifest_strict_tree_rejects_any_bytecode
+#print axioms non_vacuity_v2_pinned_oracle_accepted
+#print axioms non_vacuity_clean_model_manifest_accepted
 
 end VeritasFormal

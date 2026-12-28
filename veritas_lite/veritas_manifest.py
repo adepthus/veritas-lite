@@ -14,9 +14,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from ._file_lock import reject_symlink_path
 from ._json_strict import strict_json_load_file
 
 SCHEMA = "veritas_manifest_v1"
@@ -83,15 +85,41 @@ def _sha256_file(path: str) -> str:
 
 
 def _skip_file_name(name: str) -> bool:
-    return name.lower().endswith(".pyc")
+    low = name.lower()
+    return low.endswith(".pyc") or low.endswith(".pyo")
+
+
+def _is_symlink_or_reparse(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (attrs & reparse_flag))
 
 
 def iter_manifest_files(
     root: str,
     exclude_abs: Optional[str] = None,
     exclude_paths: Optional[Iterable[str]] = None,
+    *,
+    reject_symlinks: bool = True,
+    strict_no_bytecode: bool = False,
 ) -> Iterable[str]:
-    """Yield regular files under root (no symlinks, skips junk directories and *.pyc)."""
+    """Yield regular files under root (fail-closed on symlinks by default).
+
+    When ``reject_symlinks=True`` (default), any symlink or Windows reparse point
+    discovered inside ``root`` — checked before skip-name filters so symlinks named
+    ``*.pyc``, ``__pycache__``, or ``.git`` cannot bypass detection — raises
+    ``ValueError`` instead of being silently skipped.
+    When ``strict_no_bytecode=True`` (CLI ``--strict-tree``), ``.pyc``/``.pyo``
+    files, ``__pycache__`` directories, and non-regular files also fail closed.
+    """
+    if reject_symlinks and _is_symlink_or_reparse(root):
+        raise ValueError(f"Symlink root forbidden for manifest: {root!r}")
     root_abs = os.path.abspath(root)
     excluded = set()
     if exclude_abs:
@@ -102,17 +130,40 @@ def iter_manifest_files(
                 excluded.add(os.path.abspath(p))
 
     for dirpath, dirnames, filenames in os.walk(root_abs, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in SKIP_DIR_NAMES and not os.path.islink(os.path.join(dirpath, d))
-        )
-        for name in filenames:
-            if _skip_file_name(name):
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            d_full = os.path.join(dirpath, d)
+            if os.path.abspath(d_full) in excluded:
                 continue
+            if _is_symlink_or_reparse(d_full):
+                if reject_symlinks:
+                    raise ValueError(f"Symlink directory forbidden inside manifest root: {d_full!r}")
+                continue
+            if d == "__pycache__":
+                if strict_no_bytecode:
+                    raise ValueError(f"Bytecode cache directory forbidden in strict manifest mode: {d_full!r}")
+                continue
+            if d in SKIP_DIR_NAMES:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for name in sorted(filenames):
             full = os.path.join(dirpath, name)
-            if os.path.islink(full) or not os.path.isfile(full):
-                continue
             if os.path.abspath(full) in excluded:
+                continue
+            if _is_symlink_or_reparse(full):
+                if reject_symlinks:
+                    raise ValueError(f"Symlink file forbidden inside manifest root: {full!r}")
+                continue
+            if _skip_file_name(name):
+                if strict_no_bytecode:
+                    raise ValueError(f"Bytecode file forbidden in strict manifest mode: {full!r}")
+                continue
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode):
+                if strict_no_bytecode or reject_symlinks:
+                    raise ValueError(f"Non-regular file forbidden inside manifest root: {full!r}")
                 continue
             yield full
 
@@ -142,11 +193,22 @@ def build_manifest(
     root: str,
     exclude_abs: Optional[str] = None,
     exclude_paths: Optional[Iterable[str]] = None,
+    *,
+    reject_symlinks: bool = True,
+    strict_no_bytecode: bool = False,
 ) -> Dict:
+    if reject_symlinks and _is_symlink_or_reparse(root):
+        raise ValueError(f"Symlink root forbidden for manifest: {root!r}")
     if not os.path.isdir(root):
         raise NotADirectoryError(root)
     rows: List[Tuple[str, str]] = []
-    for full in iter_manifest_files(root, exclude_abs=exclude_abs, exclude_paths=exclude_paths):
+    for full in iter_manifest_files(
+        root,
+        exclude_abs=exclude_abs,
+        exclude_paths=exclude_paths,
+        reject_symlinks=reject_symlinks,
+        strict_no_bytecode=strict_no_bytecode,
+    ):
         rows.append((rel_posix(root, full), _sha256_file(full)))
     rows.sort(key=lambda r: r[0])
     files = [{"path": p, "sha256": digest} for p, digest in rows]
@@ -166,12 +228,13 @@ def manifest_bytes(manifest: Dict) -> bytes:
 
 
 def write_manifest(manifest: Dict, out_path: str) -> str:
-    parent = os.path.dirname(os.path.abspath(out_path))
+    safe_out = reject_symlink_path(out_path)
+    parent = os.path.dirname(os.path.abspath(safe_out))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as f:
+    with open(safe_out, "wb") as f:
         f.write(manifest_bytes(manifest))
-    return out_path
+    return safe_out
 
 
 def load_manifest(path: str) -> Dict:
@@ -251,6 +314,8 @@ def main(argv=None) -> int:
     p.add_argument("--print-root", action="store_true", help="Print root_sha256 to stdout")
     p.add_argument("--check", metavar="MANIFEST", help="Verify directory tree against existing manifest")
     p.add_argument("--exclude", action="append", default=[], help="Extra file path(s) to exclude")
+    p.add_argument("--allow-symlinks", action="store_true", help="Skip symlinks instead of failing closed")
+    p.add_argument("--strict-tree", action="store_true", help="Also fail closed on .pyc/.pyo files and __pycache__ dirs")
     args = p.parse_args(argv)
 
     if not args.output and not args.check:
@@ -263,7 +328,12 @@ def main(argv=None) -> int:
         excludes.append(args.check)
 
     try:
-        built = build_manifest(args.directory, exclude_paths=excludes)
+        built = build_manifest(
+            args.directory,
+            exclude_paths=excludes,
+            reject_symlinks=not args.allow_symlinks,
+            strict_no_bytecode=bool(args.strict_tree),
+        )
     except NotADirectoryError:
         print("FAIL", args.directory)
         print(" - not a directory")

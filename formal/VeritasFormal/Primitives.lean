@@ -16,6 +16,8 @@ inductive SigningDomain where
   | bundleSigV2
   | challengeV1
   | settleV1
+  | challengeV2
+  | settleV2
   deriving DecidableEq, Repr
 
 /-- Exact wire domain tags matching `veritas_lite`. -/
@@ -24,6 +26,8 @@ def SigningDomain.tag : SigningDomain → String
   | .bundleSigV2 => "veritas/bundle-sig/v2"
   | .challengeV1 => "veritas/challenge/v1"
   | .settleV1    => "veritas/settle/v1"
+  | .challengeV2 => "veritas/challenge/v2"
+  | .settleV2    => "veritas/settle/v2"
 
 theorem SigningDomain.tag_injective :
     ∀ a b : SigningDomain, a.tag = b.tag → a = b := by
